@@ -38,7 +38,7 @@ Running local AI used to mean choosing between *smart* and *fast* — or crushin
 One line (installs Rust if missing, builds, puts the binary in `~/.local/bin`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Ryzen1998/llm_panel/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/rishikoushikz/qbot/main/install.sh | bash
 ```
 
 Or from a local checkout:

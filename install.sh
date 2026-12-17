@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # qbot one-line installer:
-#   curl -fsSL https://raw.githubusercontent.com/Ryzen1998/llm_panel/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/rishikoushikz/qbot/main/install.sh | bash
 #
 # Env overrides:
 #   INSTALL_DIR   where to put the binary   (default ~/.local/bin)
@@ -8,7 +8,7 @@
 #   LLM_PANEL_REPO / LLM_PANEL_BRANCH   source repo / branch
 set -euo pipefail
 
-REPO="${LLM_PANEL_REPO:-Ryzen1998/llm_panel}"
+REPO="${LLM_PANEL_REPO:-rishikoushikz/qbot}"
 BRANCH="${LLM_PANEL_BRANCH:-main}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 RUN_SETUP="${RUN_SETUP:-0}"
