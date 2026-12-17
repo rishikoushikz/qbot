@@ -452,18 +452,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
 
 [[package]]
-name = "llm-panel"
-version = "0.3.0"
-dependencies = [
- "clap",
- "libc",
- "ratatui",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -575,6 +563,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "qbot"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "libc",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# llm-panel one-line installer:
+# qbot one-line installer:
 #   curl -fsSL https://raw.githubusercontent.com/Ryzen1998/llm_panel/main/install.sh | bash
 #
 # Env overrides:
 #   INSTALL_DIR   where to put the binary   (default ~/.local/bin)
-#   RUN_SETUP=1   also run `llm-panel setup` after installing
+#   RUN_SETUP=1   also run `qbot setup` after installing
 #   LLM_PANEL_REPO / LLM_PANEL_BRANCH   source repo / branch
 set -euo pipefail
 
@@ -43,8 +43,8 @@ log "building release binary"
 
 # 4. Install
 mkdir -p "$INSTALL_DIR"
-install -m 755 "$TMP/src/target/release/llm-panel" "$INSTALL_DIR/llm-panel"
-log "installed $INSTALL_DIR/llm-panel"
+install -m 755 "$TMP/src/target/release/qbot" "$INSTALL_DIR/qbot"
+log "installed $INSTALL_DIR/qbot"
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *) log "note: $INSTALL_DIR is not on PATH — add: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
@@ -52,7 +52,7 @@ esac
 
 # 5. Optional model stack
 if [ "$RUN_SETUP" = "1" ]; then
-  "$INSTALL_DIR/llm-panel" setup
+  "$INSTALL_DIR/qbot" setup
 else
-  log "done. run: llm-panel setup   (or llm-panel for the TUI)"
+  log "done. run: qbot setup   (or qbot for the TUI)"
 fi

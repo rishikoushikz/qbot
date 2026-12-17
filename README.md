@@ -1,6 +1,6 @@
 <div align="center">
 
-# LLM Panel
+# qbot
 
 **A terminal-only control panel for a local AI studio on NVIDIA RTX 50-Series (Blackwell) GPUs.**  
 Powered by **[Basalt](https://github.com/jesdga95/basalt)**, **[Qwen4-35B-A3B Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt)**, and **[OpenCode v2](https://opencode.ai)** — installed with one command, controlled from your terminal.
@@ -45,8 +45,8 @@ Or from a local checkout:
 
 ```bash
 cargo build --release
-install -m 755 target/release/llm-panel ~/.local/bin/llm-panel   # or anywhere on PATH
-llm-panel setup        # one-click installer: Basalt, cuBLAS 13, model, OpenCode
+install -m 755 target/release/qbot ~/.local/bin/qbot   # or anywhere on PATH
+qbot setup        # one-click installer: Basalt, cuBLAS 13, model, OpenCode
 ```
 
 The installer handles everything with live progress and logs:
@@ -63,7 +63,7 @@ State lives in `~/local-llm/` (same `panel-state.json` format as before).
 
 ## TUI Dashboard
 
-Run `llm-panel` with no arguments for a full-screen terminal dashboard:
+Run `qbot` with no arguments for a full-screen terminal dashboard:
 
 | Key | Action |
 | :--- | :--- |
@@ -83,16 +83,16 @@ The dashboard shows live status and a **VRAM gauge**, and handles:
 ## CLI (scriptable)
 
 ```bash
-llm-panel start [--ctx 192k] [--wait]   # start the server (optionally block until ready)
-llm-panel stop                          # stop it
-llm-panel status [--watch]              # status line, live-updating with --watch
-llm-panel ctx 256k --restart            # change context, restart now if running
-llm-panel log [-f] [--lines 100]        # tail the server log
-llm-panel opencode [dir]                # launch OpenCode in a folder (auto-starts model)
-llm-panel profiles                      # list saved model profiles (* = active)
-llm-panel use <name|index> [--restart]  # switch the active model/profile
-llm-panel setup [--ctx 128k] [--yes]    # run the installer
-llm-panel doctor                        # check GPU / RAM / Basalt / model / OpenCode
+qbot start [--ctx 192k] [--wait]   # start the server (optionally block until ready)
+qbot stop                          # stop it
+qbot status [--watch]              # status line, live-updating with --watch
+qbot ctx 256k --restart            # change context, restart now if running
+qbot log [-f] [--lines 100]        # tail the server log
+qbot opencode [dir]                # launch OpenCode in a folder (auto-starts model)
+qbot profiles                      # list saved model profiles (* = active)
+qbot use <name|index> [--restart]  # switch the active model/profile
+qbot setup [--ctx 128k] [--yes]    # run the installer
+qbot doctor                        # check GPU / RAM / Basalt / model / OpenCode
 ```
 
 ---
@@ -113,7 +113,7 @@ llm-panel doctor                        # check GPU / RAM / Basalt / model / Ope
 
 ```bash
 cargo build --release
-install -m 755 target/release/llm-panel ~/.local/bin/llm-panel
+install -m 755 target/release/qbot ~/.local/bin/qbot
 ```
 
 ---

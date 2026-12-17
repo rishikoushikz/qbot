@@ -9,7 +9,7 @@ use crate::setup;
 use crate::store::{self, Settings};
 
 #[derive(Parser)]
-#[command(name = "llm-panel", version, about = "Terminal control for the local Basalt model server")]
+#[command(name = "qbot", version, about = "Terminal control for the local Basalt model server")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -165,7 +165,7 @@ pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
 }
 
 pub fn run(args: Vec<String>) -> i32 {
-    let cli = Cli::parse_from(std::iter::once("llm-panel".to_string()).chain(args));
+    let cli = Cli::parse_from(std::iter::once("qbot".to_string()).chain(args));
     match cli.cmd {
         Cmd::Start { ctx, wait } => cmd_start(ctx, wait),
         Cmd::Stop => cmd_stop(),
@@ -199,7 +199,7 @@ fn cmd_start(ctx: Option<String>, wait: bool) -> i32 {
             println!("\n{}", status_line(&server.info(), &s.profile()));
             0
         } else {
-            println!("\nnot ready in time — check `llm-panel log`");
+            println!("\nnot ready in time — check `qbot log`");
             1
         }
     } else {
@@ -365,7 +365,7 @@ fn cmd_use(name: &str, restart: bool) -> i32 {
             .unwrap_or(usize::MAX),
     };
     if idx == usize::MAX {
-        eprintln!("error: no profile named '{name}' — see `llm-panel profiles`");
+        eprintln!("error: no profile named '{name}' — see `qbot profiles`");
         return 1;
     }
     s.active_profile = idx;
@@ -446,7 +446,7 @@ fn cmd_doctor() -> i32 {
         println!("\nAll good.");
         0
     } else {
-        println!("\nRun `llm-panel setup` to install what's missing.");
+        println!("\nRun `qbot setup` to install what's missing.");
         1
     }
 }

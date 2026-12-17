@@ -98,13 +98,13 @@ fn self_install() {
     let local_bin = home.join(".local/bin");
     let _ = std::fs::create_dir_all(&bin_dir);
     let _ = std::fs::create_dir_all(&local_bin);
-    let target_bin = bin_dir.join("llm-panel");
+    let target_bin = bin_dir.join("qbot");
     if let Ok(exe) = std::env::current_exe() {
         if exe != target_bin && std::fs::copy(&exe, &target_bin).is_ok() {
             let _ = std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let link = local_bin.join("llm-panel");
+    let link = local_bin.join("qbot");
     let _ = std::fs::remove_file(&link);
     let _ = std::os::unix::fs::symlink(&target_bin, &link);
 }
@@ -345,7 +345,7 @@ fn install_basalt(cancel: &Arc<AtomicBool>, uv_bin: &Path, p: &mut dyn Progress)
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
     let mut resp = agent
         .get("https://api.github.com/repos/jesdga95/basalt/releases/latest")
-        .header("User-Agent", "llm-panel")
+        .header("User-Agent", "qbot")
         .call()
         .map_err(|e| format!("Couldn't query Basalt releases: {e}"))?;
     let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
@@ -413,7 +413,7 @@ fn install_cublas13(cancel: &Arc<AtomicBool>, p: &mut dyn Progress) -> Result<()
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
     let mut resp = agent
         .get("https://pypi.org/pypi/nvidia-cublas/json")
-        .header("User-Agent", "llm-panel")
+        .header("User-Agent", "qbot")
         .call()
         .map_err(|e| format!("Couldn't query PyPI nvidia-cublas: {e}"))?;
     let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn merge_writes_v2_providers_and_preserves_settings() {
-        let dir = std::env::temp_dir().join(format!("llm-panel-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("qbot-test-{}", std::process::id()));
         let cfg_dir = dir.join(".config/opencode");
         std::fs::create_dir_all(&cfg_dir).unwrap();
         let cfg_path = cfg_dir.join("opencode.json");
