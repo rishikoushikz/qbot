@@ -1,0 +1,639 @@
+//! Full-screen terminal dashboard: start/stop the model, switch context, watch VRAM,
+//! launch OpenCode, run the installer. No chat.
+use ratatui::crossterm::event::{KeyCode, KeyEventKind};
+use ratatui::{
+    DefaultTerminal, Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph},
+};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::server::{self, Server, Status};
+use crate::setup;
+use crate::store::{self, Settings};
+
+enum SetupEv {
+    Step(String),
+    Progress(String),
+    Log(String),
+    Done(Result<String, String>),
+}
+
+struct ChannTx(Sender<SetupEv>);
+impl setup::Progress for ChannTx {
+    fn log(&mut self, m: String) {
+        let _ = self.0.send(SetupEv::Log(m));
+    }
+    fn step(&mut self, m: String) {
+        let _ = self.0.send(SetupEv::Step(m));
+    }
+    fn progress(&mut self, _: f32, d: String) {
+        let _ = self.0.send(SetupEv::Progress(d));
+    }
+}
+
+struct SetupTask {
+    rx: Receiver<SetupEv>,
+    step: String,
+    progress: f32,
+    logs: Vec<String>,
+}
+
+struct Picker {
+    items: Vec<String>,
+    sel: usize,
+    input: String,
+    editing: bool,
+}
+
+struct ModelPicker {
+    items: Vec<String>,
+    sel: usize,
+}
+
+enum Dialog {
+    None,
+    ConfirmRestart(u64),
+    Picker(Picker),
+    Model(ModelPicker),
+    Log,
+}
+
+struct App {
+    settings: Settings,
+    server: Server,
+    ctx_sel: u64,
+    msg: String,
+    dialog: Dialog,
+    last_activity: Instant,
+    pending_opencode: Option<String>,
+    setup_task: Option<SetupTask>,
+    log_scroll: usize,
+    log_max: usize,
+    quit: bool,
+}
+
+impl App {
+    fn new() -> Self {
+        let s = Settings::load();
+        let prof = s.profile().clone();
+        let ctx_sel = if server::CTX_CHOICES.iter().any(|c| c.0 == s.ctx) { s.ctx } else { 131072 };
+        let server = Server::new(prof, ctx_sel);
+        Self {
+            settings: s,
+            server,
+            ctx_sel,
+            msg: String::new(),
+            dialog: Dialog::None,
+            last_activity: Instant::now(),
+            pending_opencode: None,
+            setup_task: None,
+            log_scroll: 0,
+            log_max: 0,
+            quit: false,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.server.info().status.running()
+    }
+
+    fn touch(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn start_model(&mut self) {
+        let prof = self.settings.profile().clone();
+        if prof.is_remote {
+            self.msg = "Remote profile — nothing to start".into();
+            return;
+        }
+        match self.server.info().status {
+            Status::Ready => {
+                self.msg = "Model is already running.".into();
+                return;
+            }
+            Status::Loading => {
+                self.msg = "Model is already starting…".into();
+                return;
+            }
+            Status::Stopping => {
+                self.msg = "Still stopping — try again in a moment.".into();
+                return;
+            }
+            _ => {}
+        }
+        self.settings.ctx = self.ctx_sel;
+        self.settings.save();
+        match self.server.start(self.ctx_sel) {
+            Ok(()) => {
+                self.touch();
+                self.msg = format!("Starting ({} ctx)…", crate::cli::ctx_label(self.ctx_sel));
+            }
+            Err(e) => self.msg = format!("error: {e}"),
+        }
+    }
+
+    fn stop_model(&mut self) {
+        match self.server.info().status {
+            Status::Stopped => {
+                self.msg = "Model is already stopped.".into();
+                return;
+            }
+            Status::Stopping => {
+                self.msg = "Already stopping…".into();
+                return;
+            }
+            Status::Crashed => {
+                self.msg = "Model is not running (crashed).".into();
+                return;
+            }
+            _ => {}
+        }
+        self.server.stop();
+        self.msg = "Stopping…".into();
+    }
+
+    fn pick_ctx(&mut self, n: u64) {
+        self.ctx_sel = n;
+        if self.running() {
+            self.dialog = Dialog::ConfirmRestart(n);
+        } else {
+            self.settings.ctx = n;
+            self.settings.save();
+            self.msg = format!("Context set to {}.", crate::cli::ctx_label(n));
+        }
+    }
+
+    fn apply_ctx_restart(&mut self, n: u64) {
+        self.settings.ctx = n;
+        self.settings.save();
+        self.stop_model();
+        self.msg = format!("Restarting with {} ctx…", crate::cli::ctx_label(n));
+        let server = self.server.handle();
+        let prof = self.settings.profile().clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(20) {
+                if server::find_pid(prof.port, &prof.model).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let _ = server.start(n);
+        });
+    }
+
+    fn open_picker(&mut self) {
+        let mut items: Vec<String> = self.settings.recent.clone();
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd = cwd.to_string_lossy().into_owned();
+            if !items.contains(&cwd) {
+                items.insert(0, cwd);
+            }
+        }
+        items.push("Type a path…".into());
+        self.dialog = Dialog::Picker(Picker { items, sel: 0, input: String::new(), editing: false });
+    }
+
+    fn open_model_picker(&mut self) {
+        let items: Vec<String> = self
+            .settings
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let end = if p.is_remote { format!("{} · remote", p.name) } else { format!("{} · :{}", p.name, p.port) };
+                if i == self.settings.active_profile {
+                    format!("* {end}")
+                } else {
+                    end
+                }
+            })
+            .collect();
+        let sel = self.settings.active_profile.min(items.len().saturating_sub(1));
+        self.dialog = Dialog::Model(ModelPicker { items, sel });
+    }
+
+    fn switch_profile(&mut self, idx: usize) {
+        if idx >= self.settings.profiles.len() {
+            return;
+        }
+        self.settings.active_profile = idx;
+        self.settings.save();
+        let prof = self.settings.profile().clone();
+        let was_running = self.running();
+        if was_running {
+            self.server.stop();
+        }
+        self.server.set_profile(prof.clone());
+        if was_running {
+            self.start_model();
+        }
+        self.touch();
+        self.msg = format!("Switched to {}.", prof.name);
+    }
+
+    fn tick(&mut self) {
+        // Settle transient start/stop messages once the state transition finishes.
+        let st = self.server.info().status;
+        let transient = self.msg == "Stopping…"
+            || self.msg.starts_with("Starting (")
+            || self.msg.starts_with("Restarting with");
+        if transient {
+            match st {
+                Status::Ready => self.msg = "Model ready.".into(),
+                Status::Stopped => self.msg = "Stopped.".into(),
+                Status::Crashed => self.msg = "Model crashed — press l for the log.".into(),
+                _ => {}
+            }
+        }
+        // idle auto-unload, paused while OpenCode is running
+        if self.settings.idle_unload_mins > 0
+            && self.server.info().status == Status::Ready
+            && self.last_activity.elapsed().as_secs() >= self.settings.idle_unload_mins as u64 * 60
+        {
+            if server::pids_matching("opencode").is_empty() {
+                self.stop_model();
+                self.msg = format!("Model unloaded after {} min idle", self.settings.idle_unload_mins);
+            } else {
+                self.touch();
+            }
+        }
+        // auto-start before OpenCode, then hand the terminal over
+        if let Some(dir) = self.pending_opencode.take() {
+            let prof = self.settings.profile().clone();
+            match self.server.info().status {
+                Status::Ready => {
+                    self.dialog = Dialog::None;
+                    ratatui::restore();
+                    let r = crate::cli::open_opencode_dir(&dir);
+                    ratatui::init();
+                    self.msg = match r {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    self.touch();
+                }
+                Status::Stopped | Status::Crashed if self.settings.auto_start && !prof.is_remote => {
+                    self.start_model();
+                }
+                _ => {
+                    // still loading/stopping: keep the request and retry next tick
+                    self.pending_opencode = Some(dir);
+                    self.msg = "Starting model before OpenCode…".into();
+                }
+            }
+        }
+        // setup progress
+        if let Some(mut t) = self.setup_task.take() {
+            let mut done = false;
+            while let Ok(ev) = t.rx.try_recv() {
+                match ev {
+                    SetupEv::Step(s) => t.step = s,
+                    SetupEv::Progress(d) => t.logs.push(d),
+                    SetupEv::Log(l) => {
+                        t.logs.push(l);
+                        if t.logs.len() > 60 {
+                            t.logs.remove(0);
+                        }
+                    }
+                    SetupEv::Done(r) => {
+                        self.msg = r.unwrap_or_else(|e| format!("setup error: {e}"));
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                self.setup_task = Some(t);
+            }
+        }
+    }
+
+    fn start_setup(&mut self) {
+        if self.setup_task.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let ctx_sel = self.ctx_sel;
+        std::thread::spawn(move || {
+            let mut p = ChannTx(tx);
+            let r = setup::run_setup(&c2, true, ctx_sel, setup::total_ram_gb(), &mut p);
+            let _ = p.0.send(SetupEv::Done(r.map(|_| "Setup complete.".to_string()).map_err(|e| e)));
+        });
+        self.setup_task = Some(SetupTask { rx, step: "Starting setup…".into(), progress: 0.0, logs: vec![] });
+    }
+}
+
+fn handle_key(app: &mut App, code: KeyCode) {
+    match &mut app.dialog {
+        Dialog::None => match code {
+            KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+            KeyCode::Char('s') => app.start_model(),
+            KeyCode::Char('x') => app.stop_model(),
+            KeyCode::Char('1') => app.pick_ctx(131072),
+            KeyCode::Char('2') => app.pick_ctx(196608),
+            KeyCode::Char('3') => app.pick_ctx(262144),
+            KeyCode::Char('o') => app.open_picker(),
+            KeyCode::Tab => app.open_model_picker(),
+            KeyCode::Char('l') => {
+                app.log_scroll = 0;
+                app.dialog = Dialog::Log;
+            }
+            KeyCode::Char('u') => app.start_setup(),
+            _ => {}
+        },
+        Dialog::ConfirmRestart(n) => match code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let n = *n;
+                app.dialog = Dialog::None;
+                app.apply_ctx_restart(n);
+            }
+            KeyCode::Char('n') | KeyCode::Esc => app.dialog = Dialog::None,
+            _ => {}
+        },
+        Dialog::Picker(p) => {
+            if p.editing {
+                match code {
+                    KeyCode::Enter => {
+                        let path = std::mem::take(&mut p.input);
+                        app.dialog = Dialog::None;
+                        if !path.is_empty() {
+                            app.launch(path);
+                        }
+                    }
+                    KeyCode::Esc => {
+                        p.editing = false;
+                        p.input.clear();
+                    }
+                    KeyCode::Char(c) => p.input.push(c),
+                    KeyCode::Backspace => {
+                        p.input.pop();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match code {
+                KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down => p.sel = (p.sel + 1).min(p.items.len().saturating_sub(1)),
+                KeyCode::Enter => {
+                    let sel = p.items.get(p.sel).cloned();
+                    app.dialog = Dialog::None;
+                    match sel {
+                        Some(s) if s == "Type a path…" => {
+                            app.dialog = Dialog::Picker(Picker { items: vec![], sel: 0, input: String::new(), editing: true });
+                        }
+                        Some(s) => app.launch(s),
+                        None => {}
+                    }
+                }
+                KeyCode::Esc => app.dialog = Dialog::None,
+                _ => {}
+            }
+        }
+        Dialog::Model(m) => match code {
+            KeyCode::Up => m.sel = m.sel.saturating_sub(1),
+            KeyCode::Down => m.sel = (m.sel + 1).min(m.items.len().saturating_sub(1)),
+            KeyCode::Enter => {
+                let sel = m.sel;
+                app.dialog = Dialog::None;
+                app.switch_profile(sel);
+            }
+            KeyCode::Esc | KeyCode::Tab => app.dialog = Dialog::None,
+            _ => {}
+        },
+        Dialog::Log => match code {
+            KeyCode::Esc | KeyCode::Char('l') | KeyCode::Char('q') => app.dialog = Dialog::None,
+            KeyCode::Up | KeyCode::Char('k') => app.log_scroll = (app.log_scroll + 1).min(app.log_max),
+            KeyCode::Down | KeyCode::Char('j') => app.log_scroll = app.log_scroll.saturating_sub(1),
+            KeyCode::PageUp => app.log_scroll = (app.log_scroll + 10).min(app.log_max),
+            KeyCode::PageDown => app.log_scroll = app.log_scroll.saturating_sub(10),
+            KeyCode::Home => app.log_scroll = app.log_max,
+            KeyCode::End => app.log_scroll = 0,
+            _ => {}
+        },
+    }
+}
+
+impl App {
+    fn launch(&mut self, dir: String) {
+        self.pending_opencode = Some(dir);
+    }
+}
+
+fn render(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let info = app.server.info();
+    let prof = app.settings.profile();
+
+    let outer = Block::default().borders(Borders::ALL).title(" LLM Panel ");
+    f.render_widget(outer, area);
+    let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(2));
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+
+    // status line
+    let (status, status_style) = if prof.is_remote {
+        (format!("● remote · {}", store::fmt_k(prof.default_ctx.max(4096))), Style::default().fg(Color::Green))
+    } else {
+        let (dot, style) = match info.status {
+            Status::Ready => ("●", Color::Green),
+            Status::Loading | Status::Stopping => ("◐", Color::Yellow),
+            Status::Crashed => ("✗", Color::Red),
+            Status::Stopped => ("○", Color::DarkGray),
+        };
+        (
+            format!("{dot} {} · Basalt · {} ctx", info.status.label(), store::fmt_k(info.n_ctx.max(1))),
+            Style::default().fg(style),
+        )
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(status, status_style),
+            Span::raw(format!("  ·  {}  ·  idle unload {}m", prof.name, app.settings.idle_unload_mins)),
+        ])),
+        rows[0],
+    );
+
+    // VRAM gauge
+    let gauge = match info.vram {
+        Some((used, total)) => {
+            let frac = (used as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+            Gauge::default()
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!(" VRAM {:.1}/{:.1} GB (whole GPU) ", used as f64 / 1024.0, total as f64 / 1024.0)),
+                )
+                .gauge_style(Style::default().fg(if frac > 0.96 { Color::Red } else { Color::Cyan }))
+                .ratio(frac as f64)
+        }
+        None => Gauge::default().block(Block::default().borders(Borders::ALL).title(" VRAM n/a ")).ratio(0.0),
+    };
+    f.render_widget(gauge, rows[1]);
+
+    // context selector + hints + message
+    let seg = |key: u8, n: u64, label: &str| {
+        Span::styled(
+            format!(" [{key}] {label} "),
+            if app.ctx_sel == n { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() },
+        )
+    };
+    let msg = if app.msg.is_empty() { " ".to_string() } else { app.msg.clone() };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::raw(" ctx: "),
+                seg(1, 131072, "128K"),
+                Span::raw(" "),
+                seg(2, 196608, "192K"),
+                Span::raw(" "),
+                seg(3, 262144, "256K"),
+                Span::raw("  s start · x stop · o OpenCode · Tab model · l log · u setup · q quit"),
+            ]),
+            Line::from(Span::styled(msg, Style::default().fg(Color::Yellow))),
+        ]),
+        rows[2],
+    );
+
+    match &app.dialog {
+        Dialog::ConfirmRestart(n) => {
+            let r = center(area, 44, 6);
+            f.render_widget(Clear, r);
+            f.render_widget(Block::default().borders(Borders::ALL).title(" Restart? "), r);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(format!("Apply {} context now?", crate::cli::ctx_label(*n))),
+                    Line::from("y: restart · n: cancel"),
+                ]),
+                Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)),
+            );
+        }
+        Dialog::Picker(p) => {
+            let r = center(area, 60, (p.items.len() as u16 + 4).min(20));
+            f.render_widget(Clear, r);
+            f.render_widget(Block::default().borders(Borders::ALL).title(" OpenCode — choose folder "), r);
+            let items: Vec<ListItem> = p
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let style = if i == p.sel { Style::default().bg(Color::DarkGray) } else { Style::default() };
+                    ListItem::new(Line::from(Span::styled(format!(" {it} "), style)))
+                })
+                .collect();
+            f.render_widget(
+                List::new(items),
+                Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(if p.editing { 3 } else { 1 })),
+            );
+            if p.editing {
+                f.render_widget(
+                    Paragraph::new(format!(" path: {}_", p.input)),
+                    Rect::new(r.x + 1, r.y + r.height - 2, r.width.saturating_sub(2), 1),
+                );
+            }
+        }
+        Dialog::Model(m) => {
+            let r = center(area, 50, (m.items.len() as u16 + 4).min(16));
+            f.render_widget(Clear, r);
+            f.render_widget(Block::default().borders(Borders::ALL).title(" Model — Tab/Esc to close "), r);
+            let items: Vec<ListItem> = m
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let style = if i == m.sel { Style::default().bg(Color::DarkGray) } else { Style::default() };
+                    ListItem::new(Line::from(Span::styled(format!(" {it} "), style)))
+                })
+                .collect();
+            f.render_widget(List::new(items), Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)));
+        }
+        Dialog::Log => {
+            let r = center(area, area.width.saturating_sub(4), area.height.saturating_sub(4));
+            f.render_widget(Clear, r);
+            let inner_h = r.height.saturating_sub(2) as usize;
+            let full = server::tail_log(5000);
+            let lines: Vec<&str> = if full.is_empty() { Vec::new() } else { full.lines().collect() };
+            let total = lines.len();
+            app.log_max = total.saturating_sub(inner_h);
+            app.log_scroll = app.log_scroll.min(app.log_max);
+            let end = total.saturating_sub(app.log_scroll);
+            let start = end.saturating_sub(inner_h);
+            let title = if total == 0 {
+                " Server log · empty · Esc close ".to_string()
+            } else {
+                format!(" Server log · {}-{} of {} · ↑/↓ PgUp/PgDn scroll · Esc close ", start + 1, end, total)
+            };
+            let view = lines[start..end].join("\n");
+            f.render_widget(
+                Paragraph::new(view).block(Block::default().borders(Borders::ALL).title(title)),
+                r,
+            );
+        }
+        Dialog::None => {}
+    }
+
+    if let Some(t) = &app.setup_task {
+        let r = center(area, 70, 10);
+        f.render_widget(Clear, r);
+        f.render_widget(Block::default().borders(Borders::ALL).title(" Setup "), r);
+        let inner = Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2));
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        f.render_widget(Paragraph::new(t.step.as_str()), rows[0]);
+        f.render_widget(Gauge::default().ratio(t.progress as f64).gauge_style(Style::default().fg(Color::Cyan)), rows[1]);
+        let logs: Vec<ListItem> = t
+            .logs
+            .iter()
+            .map(|l| ListItem::new(Line::from(Span::styled(l.clone(), Style::default().fg(Color::DarkGray)))))
+            .collect();
+        f.render_widget(List::new(logs), rows[2]);
+    }
+}
+
+fn center(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+fn main_loop(term: &mut DefaultTerminal) -> Result<(), String> {
+    let mut app = App::new();
+    loop {
+        if app.quit {
+            return Ok(());
+        }
+        app.tick();
+        term.draw(|f| render(f, &mut app)).map_err(|e| e.to_string())?;
+        if ratatui::crossterm::event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            if let ratatui::crossterm::event::Event::Key(k) = ratatui::crossterm::event::read().map_err(|e| e.to_string())? {
+                if k.kind == KeyEventKind::Press {
+                    handle_key(&mut app, k.code);
+                }
+            }
+        }
+    }
+}
+
+pub fn run() -> i32 {
+    let mut term = ratatui::init();
+    let r = main_loop(&mut term);
+    ratatui::restore();
+    if let Err(e) = r {
+        eprintln!("error: {e}");
+        return 1;
+    }
+    0
+}

@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PORT: u16 = 8080;
+pub const PORT: u16 = 1200;
 pub const MODEL_FILE: &str = "Qwen4-35B-A3B-Unbound-NVFP4.basalt";
 pub const MODEL_NAME: &str = "Qwen4 35B Unbound";
 pub const CTX_CHOICES: [(u64, &str, &str); 3] = [
@@ -93,40 +93,6 @@ pub fn detect_gpu_full() -> Option<(String, u64, String)> {
     Some((name, mib, cap))
 }
 
-/// Scan `~/local-llm/models/gguf/` (and 1-level subdirs) for `.gguf` model files (excluding `mmproj*` and non-first split shards).
-pub fn discover_ggufs() -> Vec<String> {
-    let base = models_dir();
-    let mut out = Vec::new();
-    let mut scan = |dir: &std::path::Path, prefix: &str| {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-            let low = name.to_lowercase();
-            if !low.ends_with(".gguf") || low.contains("mmproj") {
-                continue;
-            }
-            if low.contains("-of-") && !low.contains("-00001-of-") {
-                continue;
-            }
-            out.push(if prefix.is_empty() { name } else { format!("{prefix}/{name}") });
-        }
-    };
-    scan(&base, "");
-    for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if let Some(sub) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                scan(&p, &sub);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
 pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
     let port_str = port.to_string();
     let model_bytes = model_file.as_bytes();
@@ -161,7 +127,7 @@ fn http_get(port: u16, path: &str) -> Option<(u16, String)> {
     Some((code, body))
 }
 
-fn vram() -> Option<(u64, u64)> {
+pub fn vram() -> Option<(u64, u64)> {
     let out = Command::new("nvidia-smi")
         .args(["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"])
         .output()
@@ -172,7 +138,7 @@ fn vram() -> Option<(u64, u64)> {
 }
 
 impl Server {
-    pub fn new(ctx: egui::Context, profile: ModelProfile, n_ctx: u64) -> Self {
+    pub fn new(profile: ModelProfile, n_ctx: u64) -> Self {
         let is_remote = profile.is_remote;
         let init_ctx = if is_remote { profile.default_ctx.max(4096) } else { n_ctx };
         let s = Server {
@@ -187,29 +153,43 @@ impl Server {
             stopping: Arc::new(Mutex::new(None)),
         };
         let (info, prof, child, stopping) = (s.info.clone(), s.profile.clone(), s.child.clone(), s.stopping.clone());
+        poll(&info, &prof, &child, &stopping);
         std::thread::spawn(move || {
             loop {
-                poll(&info, &prof, &child, &stopping, &ctx);
+                poll(&info, &prof, &child, &stopping);
                 std::thread::sleep(Duration::from_millis(1500));
             }
         });
         s
     }
 
+    pub fn info(&self) -> Info {
+        self.info.lock().unwrap().clone()
+    }
+
+    /// Swap the active profile in place; the poll thread picks it up on its next tick.
     pub fn set_profile(&self, p: ModelProfile) {
         let is_remote = p.is_remote;
         let def_ctx = p.default_ctx.max(4096);
         *self.profile.lock().unwrap() = p;
         let mut i = self.info.lock().unwrap();
+        i.mtp = false;
         if is_remote {
             i.status = Status::Ready;
             i.n_ctx = def_ctx;
-            i.mtp = false;
+        } else {
+            i.status = Status::Stopped;
         }
     }
 
-    pub fn info(&self) -> Info {
-        self.info.lock().unwrap().clone()
+    /// A lightweight handle sharing the same state (for background threads).
+    pub fn handle(&self) -> Server {
+        Server {
+            info: self.info.clone(),
+            profile: self.profile.clone(),
+            child: self.child.clone(),
+            stopping: self.stopping.clone(),
+        }
     }
 
     pub fn start(&self, ctx_size: u64) -> Result<(), String> {
@@ -220,6 +200,11 @@ impl Server {
             i.n_ctx = prof.default_ctx.max(4096);
             i.mtp = false;
             return Ok(());
+        }
+        // Guard against double-start (e.g. holding `s` while loading).
+        let st = self.info.lock().unwrap().status;
+        if matches!(st, Status::Ready | Status::Loading) {
+            return Err(if st == Status::Ready { "model is already running".into() } else { "model is already starting".into() });
         }
         let log = std::fs::File::create(log_file()).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
@@ -305,8 +290,34 @@ impl Server {
         if prof.is_remote {
             return;
         }
-        if let Some(pid) = find_pid(prof.port, &prof.model) {
-            unsafe { libc::kill(pid, libc::SIGINT) };
+        // Prefer the running server process; fall back to the child we spawned
+        // (covers the brief window where the launcher exists but isn't detected yet).
+        let mut group_kill = false;
+        let pid = match find_pid(prof.port, &prof.model) {
+            Some(p) => Some(p),
+            None => {
+                let mut guard = self.child.lock().unwrap();
+                let mut pid = None;
+                let mut done = false;
+                if let Some(c) = guard.as_mut() {
+                    match c.try_wait() {
+                        Ok(None) => pid = Some(c.id() as i32),
+                        Ok(Some(_)) => done = true,
+                        Err(_) => {}
+                    }
+                }
+                if done {
+                    *guard = None;
+                }
+                if pid.is_some() {
+                    group_kill = true;
+                }
+                pid
+            }
+        };
+        if let Some(pid) = pid {
+            let target = if group_kill { -pid } else { pid };
+            unsafe { libc::kill(target, libc::SIGINT) };
             *self.stopping.lock().unwrap() = Some(Instant::now());
             self.info.lock().unwrap().status = Status::Stopping;
         }
@@ -318,21 +329,15 @@ fn poll(
     profile: &Mutex<ModelProfile>,
     child: &Mutex<Option<std::process::Child>>,
     stopping: &Mutex<Option<Instant>>,
-    ctx: &egui::Context,
 ) {
     let prof = profile.lock().unwrap().clone();
     let v = vram();
     if prof.is_remote {
         let mut i = info.lock().unwrap();
-        let changed = i.status != Status::Ready || i.vram != v || i.n_ctx != prof.default_ctx.max(4096);
         i.status = Status::Ready;
         i.n_ctx = prof.default_ctx.max(4096);
         i.mtp = false;
         i.vram = v;
-        drop(i);
-        if changed {
-            ctx.request_repaint();
-        }
         return;
     }
 
@@ -342,17 +347,25 @@ fn poll(
         crashed = !st.success() && stopping.lock().unwrap().is_none() && st.code().is_some();
         *guard = None;
     }
+    let child_alive = guard.is_some();
     drop(guard);
     let pid = find_pid(prof.port, &prof.model);
     let since_stop = *stopping.lock().unwrap();
     let status = match (pid, since_stop) {
         (None, _) => {
+            let was_stopping = since_stop.is_some();
             *stopping.lock().unwrap() = None;
-            let prev = info.lock().unwrap().status;
-            if crashed || prev == Status::Crashed {
-                Status::Crashed
+            if child_alive && !crashed && !was_stopping {
+                // Our spawned launcher is alive but hasn't appeared in /proc yet —
+                // keep showing Loading instead of flickering back to Stopped.
+                Status::Loading
             } else {
-                Status::Stopped
+                let prev = info.lock().unwrap().status;
+                if crashed || prev == Status::Crashed {
+                    Status::Crashed
+                } else {
+                    Status::Stopped
+                }
             }
         }
         (Some(pid), Some(t)) => {
@@ -405,7 +418,6 @@ fn poll(
         }
     }
     let mut i = info.lock().unwrap();
-    let changed = i.status != status || i.vram != v;
     i.status = status;
     i.vram = v;
     if let Some(n) = n_ctx {
@@ -414,10 +426,24 @@ fn poll(
     if let Some(m) = mtp {
         i.mtp = m;
     }
-    drop(i);
-    if changed {
-        ctx.request_repaint();
+}
+
+/// PIDs of running processes whose cmdline contains `needle` (used to detect OpenCode etc.).
+pub fn pids_matching(needle: &str) -> Vec<i32> {
+    let needle_b = needle.as_bytes();
+    let my_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+        if pid == my_pid {
+            continue;
+        }
+        let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else { continue };
+        if cmd.windows(needle_b.len()).any(|w| w == needle_b) {
+            pids.push(pid);
+        }
     }
+    pids
 }
 
 pub fn tail_log(max_lines: usize) -> String {
