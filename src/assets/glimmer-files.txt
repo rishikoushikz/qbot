@@ -2,7 +2,7 @@
 # qbot copies llm_panel's pinned file list (MIT). # From the repositories' own lists; the small files' sums from files that match the git ids there.
 model 72dd5157704a9face1ceb07de48c77264b283911b7d73aed3705e9391d5cf278 7707 GETTING_STARTED.md
 model cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 11358 LICENSE
-model ad3a17f7aae30e47ae6f8017a6cedab5f8434df16e7e96add6a95f2650bd949b 7106 README.md
+model ac6647ad7c26140c7609e0aab56bc33fea2c758b789f3b8e23c67057de845579 7099 README.md
 model d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af 5238 USAGE_POLICY.md
 model ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3 17034 chat_template.jinja
 model f5267b3b47c5e20a51517711724551bd7413d71c7ab6fb23e9ef2ed5bf9f208b 6665 config.json

@@ -30,7 +30,7 @@ pub const ENGINE_URL: &str = "https://github.com/snirjhar-colab/glimmer-exl3-cpp
 pub const ENGINE_COMMIT: &str = "04113b912328e2f0ce182750cb45cc2c0e1572ed";
 pub const MODEL_URL: &str =
     "https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw";
-pub const MODEL_REVISION: &str = "929df756def2321d221f77672d0e8fb30ec1442b";
+pub const MODEL_REVISION: &str = "b61140db64d924cf2bda9053f73ca1fcca32fa78";
 pub const DRAFTER_URL: &str =
     "https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed";
 pub const DRAFTER_REVISION: &str = "8412b274ab5db8d7e8ef2603a87ad240fed26adb";
@@ -74,13 +74,23 @@ pub fn missing(dir: &Path) -> Vec<&'static str> {
     if !has(dir.join(".work").join("backend")) {
         out.push("its build");
     }
-    if !has(dir.join(MODEL)) {
+    let src = Source::real();
+    if !complete(dir, MODEL, &src.model_files) {
         out.push("the model");
     }
-    if !has(dir.join(DRAFTER)) {
+    if !complete(dir, DRAFTER, &src.drafter_files) {
         out.push("the drafter");
     }
     out
+}
+
+/// Every file of a model or drafter is present with its expected size (an empty folder left by
+/// a failed first download does not count).
+fn complete(dir: &Path, to: &str, files: &[File]) -> bool {
+    let base = dir.join(to);
+    files.iter().all(|f| {
+        std::fs::metadata(base.join(&f.path)).is_ok_and(|m| m.is_file() && m.len() == f.bytes)
+    })
 }
 
 pub fn is_installed() -> bool {
@@ -1149,6 +1159,18 @@ mod tests {
         assert_eq!(src.model_files.len(), 15);
         assert_eq!(src.drafter_files.len(), 7);
         assert!(src.model_bytes() > 14_000_000_000);
+    }
+
+    #[test]
+    fn empty_model_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("qbot-muse-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(MODEL)).unwrap();
+        std::fs::create_dir_all(dir.join(DRAFTER)).unwrap();
+        let lacks = missing(&dir);
+        assert!(lacks.contains(&"the model"));
+        assert!(lacks.contains(&"the drafter"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
