@@ -628,7 +628,7 @@ fn ninja(line: &str) -> Option<f32> {
         .0
         .split_once('/')?;
     let (a, b): (f32, f32) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
-    (b > 0.0 && a <= b).then(|| a / b)
+    (b > 0.0 && a <= b).then_some(a / b)
 }
 
 /// Runs a program to its end, streaming its lines to the progress log.
