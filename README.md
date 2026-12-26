@@ -41,11 +41,13 @@ Meta's 30B open-weights model on the `glimmer-exl3-cpp` engine: 262K context, im
 
 ## Install
 
-One line (installs Rust if missing, builds, puts the binary in `~/.local/bin`):
+One line (downloads the latest static musl release — works on Arch, Fedora, Ubuntu and any x86_64 Linux; falls back to building from source if no release exists) and puts the binary in `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rishikoushikz/qbot/main/install.sh | bash
 ```
+
+Env overrides: `INSTALL_DIR=...`, `RUN_SETUP=1` (then `qbot setup --yes`), `MODEL=muse|qwen4|all` with `RUN_SETUP=1`, `FORCE_SOURCE=1` to build instead of downloading.
 
 Or from a local checkout:
 
