@@ -165,10 +165,10 @@ impl Preset {
     /// The start script's variables.
     pub fn env(self) -> [(&'static str, &'static str); 3] {
         match self {
-            // 15 proposals is the engine maximum and gives the best measured
-            // speedup with the 4.0 bpw drafter; 7 proposals is slower (measured
-            // 222/249 T/s vs 408/367 T/s at the same prompts).
-            Preset::Fast => [("KV", "Q4"), ("DRAFT_MAX", "15"), ("CHUNK", "256")],
+            // 7 proposals is the OpenCode profile: its tool-call output accepts
+            // only ~16-24% of 15-token draft rounds, so 15 wastes verifications.
+            // 7 also leaves more VRAM headroom for 256K + vision.
+            Preset::Fast => [("KV", "Q4"), ("DRAFT_MAX", "7"), ("CHUNK", "256")],
             Preset::Low => [("KV", "Q4"), ("DRAFT_MAX", "0"), ("CHUNK", "256")],
         }
     }
@@ -1198,7 +1198,7 @@ mod tests {
         assert_eq!(choose(Some(13_500)).unwrap(), Preset::Low);
         assert_eq!(choose(Some(13_000)).unwrap(), Preset::Low);
         assert!(choose(Some(8_000)).is_err());
-        assert_eq!(Preset::Fast.env()[1], ("DRAFT_MAX", "15"));
+        assert_eq!(Preset::Fast.env()[1], ("DRAFT_MAX", "7"));
         assert_eq!(Preset::Low.env()[1], ("DRAFT_MAX", "0"));
     }
 
