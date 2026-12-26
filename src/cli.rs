@@ -249,6 +249,10 @@ fn cmd_start(ctx: Option<String>, wait: bool) -> i32 {
         return 0;
     }
     let size = ctx.as_deref().and_then(parse_ctx).unwrap_or(s.ctx);
+    if let Some(pid) = server::find_pid(prof.port, &prof.model) {
+        println!("Model is already running (pid {pid}).");
+        return 0;
+    }
     let server = Server::new(prof, size);
     if let Err(e) = server.start(size) {
         eprintln!("error: {e}");

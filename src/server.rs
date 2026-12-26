@@ -309,6 +309,13 @@ impl Server {
                 "model is already starting".into()
             });
         }
+        // Another qbot process (or an earlier CLI start) may already own the
+        // engine. Without this check `qbot start` spawns a second copy, which
+        // dies with `OSError: Address already in use` and leaves the first one
+        // unmanaged.
+        if let Some(pid) = find_pid(prof.port, &prof.model) {
+            return Err(format!("model is already running (pid {pid})"));
+        }
         let mut log = std::fs::File::create(log_file()).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
         if prof.engine() == crate::store::Engine::Basalt
