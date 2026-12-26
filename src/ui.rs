@@ -67,6 +67,7 @@ struct UninstallPicker {
     sel: usize,
     ticked: Vec<bool>,
     cache_all: bool,
+    engine: bool,
     confirm: bool,
 }
 
@@ -425,18 +426,24 @@ impl App {
             sel: 0,
             ticked,
             cache_all: true,
+            engine: false,
             confirm: false,
         });
     }
 
-    fn start_uninstall(&mut self, kinds: Vec<crate::models::ModelKind>, cache_all: bool) {
-        if self.setup_task.is_some() || kinds.is_empty() {
+    fn start_uninstall(
+        &mut self,
+        kinds: Vec<crate::models::ModelKind>,
+        cache_all: bool,
+        engine: bool,
+    ) {
+        if self.setup_task.is_some() || (kinds.is_empty() && !engine) {
             return;
         }
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut p = ChannTx(tx);
-            let r = crate::uninstall::run(&kinds, cache_all, &mut p)
+            let r = crate::uninstall::run(&kinds, cache_all, engine, &mut p)
                 .map(|_| "Uninstalled. Press u to install a model again.".to_string());
             let _ = p.0.send(SetupEv::Done(r));
         });
@@ -567,8 +574,9 @@ fn handle_key(app: &mut App, code: KeyCode) {
                             .map(|((k, _), _)| *k)
                             .collect();
                         let cache = p.cache_all;
+                        let engine = p.engine;
                         app.dialog = Dialog::None;
-                        app.start_uninstall(kinds, cache);
+                        app.start_uninstall(kinds, cache, engine);
                     }
                     KeyCode::Esc | KeyCode::Char('n') => p.confirm = false,
                     _ => {}
@@ -584,6 +592,7 @@ fn handle_key(app: &mut App, code: KeyCode) {
                     }
                 }
                 KeyCode::Char('c') => p.cache_all = !p.cache_all,
+                KeyCode::Char('e') => p.engine = !p.engine,
                 KeyCode::Enter => p.confirm = true,
                 KeyCode::Esc => app.dialog = Dialog::None,
                 _ => {}
@@ -867,12 +876,12 @@ fn render(f: &mut Frame, app: &mut App) {
             );
         }
         Dialog::Uninstall(p) => {
-            let r = center(area, 74, (p.items.len() as u16 + 8).min(22));
+            let r = center(area, 74, (p.items.len() as u16 + 9).min(23));
             f.render_widget(Clear, r);
             let title = if p.confirm {
                 " Uninstall — type y to confirm · n cancels "
             } else {
-                " Uninstall — space ticks · c caches · Enter "
+                " Uninstall — space ticks · c caches · e engine · Enter "
             };
             f.render_widget(Block::default().borders(Borders::ALL).title(title), r);
             let inner = Rect::new(
@@ -905,10 +914,16 @@ fn render(f: &mut Frame, app: &mut App) {
                 List::new(items),
                 Rect::new(inner.x, inner.y, inner.width, list_h),
             );
-            let mut foot = vec![Line::from(format!(
-                " {} shared uv/pip caches",
-                if p.cache_all { "[x]" } else { "[ ]" }
-            ))];
+            let mut foot = vec![
+                Line::from(format!(
+                    " {} shared uv/pip caches",
+                    if p.cache_all { "[x]" } else { "[ ]" }
+                )),
+                Line::from(format!(
+                    " {} Basalt engine (kept while a model is left)",
+                    if p.engine { "[x]" } else { "[ ]" }
+                )),
+            ];
             if p.confirm {
                 foot.push(Line::from(" Delete everything marked? y / n"));
             }

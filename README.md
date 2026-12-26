@@ -90,7 +90,7 @@ Run `qbot` with no arguments for a full-screen terminal dashboard:
 | `Tab` | Switch the active **model/profile** (list from `~/local-llm/panel-state.json`) |
 | `l` | Tail the server log (`↑/↓` or `j/k`, `PgUp/PgDn`, `Home/End` to scroll) |
 | `u` | Install a model — pick Qwen4, Muse Glimmer or both |
-| `U` | **Uninstall** models, with sizes, optional shared caches and a confirmation |
+| `U` | **Uninstall** models, with sizes, optional caches/engine and a confirmation |
 | `q` / `Esc` | Quit |
 
 The dashboard shows live status and a **VRAM gauge**, and handles:
@@ -114,7 +114,7 @@ qbot use <name|index> [--restart]  # switch the active model/profile
 qbot setup [--ctx 128k] [--yes] [--model qwen4|muse|all]   # install
 qbot setup --model muse --dry-run  # check requirements, change nothing
 qbot setup --model muse --engine-only                      # install Basalt + cuBLAS only
-qbot uninstall qwen4|muse|all [--cache-all] [--dry-run] [--yes]
+qbot uninstall qwen4|muse|all [--engine] [--cache-all] [--dry-run] [--yes]
 qbot doctor                        # check GPU / RAM / CUDA / engines / models / OpenCode
 ```
 
@@ -122,11 +122,19 @@ qbot doctor                        # check GPU / RAM / CUDA / engines / models /
 
 `qbot uninstall` (or `U` in the TUI) removes exactly what qbot installed:
 
-- the model pack (the drafter is inside it), qbot's engine folders and any resumable `.part` downloads;
-- the shared Basalt runtime, once neither model is left;
+- the model pack (the drafter is inside it), qbot's own model folders and any resumable `.part` downloads;
 - the model's profile from `panel-state.json` and its entry from `opencode.json`
   (a `.bak` is kept; other providers and settings are untouched);
 - model caches (Hugging Face). Add `--cache-all` to also clear `~/.cache/uv` and `~/.cache/pip`.
+
+The shared Basalt engine (`~/local-llm/basalt` with its cuBLAS and venv) is **kept by default**.
+Add `--engine` (or tick `e` in the TUI) to remove it too — only when no model is left; if another
+model still uses it, qbot says so and keeps it.
+
+```bash
+qbot uninstall all --engine   # both models and the shared Basalt engine
+qbot uninstall --engine       # only the engine, when no model is installed
+```
 
 Chats, `server.log`, the qbot binary and everything outside `~/local-llm` are left alone. A folder
 not made by qbot (no `.qbot-setup.json`) is refused, and `--dry-run` prints every path and its size

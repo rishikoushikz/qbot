@@ -91,6 +91,9 @@ enum Cmd {
         /// Also clear the shared uv/pip caches
         #[arg(long)]
         cache_all: bool,
+        /// Also remove the shared Basalt engine (only when no model is left)
+        #[arg(long)]
+        engine: bool,
         /// Show what would be removed, change nothing
         #[arg(long)]
         dry_run: bool,
@@ -228,9 +231,10 @@ pub fn run(args: Vec<String>) -> i32 {
             models,
             all,
             cache_all,
+            engine,
             dry_run,
             yes,
-        } => cmd_uninstall(models, all, cache_all, dry_run, yes),
+        } => cmd_uninstall(models, all, cache_all, engine, dry_run, yes),
         Cmd::Doctor => cmd_doctor(),
     }
 }
@@ -569,45 +573,55 @@ fn ask(prompt: &str) -> Option<String> {
     Some(line.trim().to_string())
 }
 
-fn cmd_uninstall(models: Vec<String>, all: bool, cache_all: bool, dry_run: bool, yes: bool) -> i32 {
+fn cmd_uninstall(
+    models: Vec<String>,
+    all: bool,
+    cache_all: bool,
+    engine: bool,
+    dry_run: bool,
+    yes: bool,
+) -> i32 {
     use crate::models::ModelKind;
     let installed = crate::models::installed_all();
     let mut kinds = if all {
         installed.clone()
     } else if models.is_empty() {
-        if installed.is_empty() {
+        if installed.is_empty() && !engine {
             println!("Nothing is installed.");
             return 0;
         }
-        if !std::io::stdin().is_terminal() {
+        if installed.is_empty() {
+            Vec::new()
+        } else if !std::io::stdin().is_terminal() {
             eprintln!("error: choose what to remove: qbot uninstall qwen4|muse|all");
             return 2;
-        }
-        println!("Installed:");
-        for (i, k) in installed.iter().enumerate() {
-            println!(
-                " {}) {} · {}",
-                i + 1,
-                k.label(),
-                crate::models::human_bytes(k.installed_bytes())
-            );
-        }
-        let answer = ask("Remove which? (numbers, commas, or all): ").unwrap_or_default();
-        if answer.eq_ignore_ascii_case("all") {
-            installed.clone()
         } else {
-            match crate::models::parse_list(std::slice::from_ref(&answer)) {
-                Ok(k) => k,
-                Err(_) => {
-                    let mut picked = Vec::new();
-                    for part in answer.split(',') {
-                        if let Ok(i) = part.trim().parse::<usize>()
-                            && let Some(k) = installed.get(i.saturating_sub(1))
-                        {
-                            picked.push(*k);
+            println!("Installed:");
+            for (i, k) in installed.iter().enumerate() {
+                println!(
+                    " {}) {} · {}",
+                    i + 1,
+                    k.label(),
+                    crate::models::human_bytes(k.installed_bytes())
+                );
+            }
+            let answer = ask("Remove which? (numbers, commas, or all): ").unwrap_or_default();
+            if answer.eq_ignore_ascii_case("all") {
+                installed.clone()
+            } else {
+                match crate::models::parse_list(std::slice::from_ref(&answer)) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        let mut picked = Vec::new();
+                        for part in answer.split(',') {
+                            if let Ok(i) = part.trim().parse::<usize>()
+                                && let Some(k) = installed.get(i.saturating_sub(1))
+                            {
+                                picked.push(*k);
+                            }
                         }
+                        picked
                     }
-                    picked
                 }
             }
         }
@@ -621,12 +635,12 @@ fn cmd_uninstall(models: Vec<String>, all: bool, cache_all: bool, dry_run: bool,
         }
     };
     kinds.retain(|k| k.has_files());
-    if kinds.is_empty() {
+    if kinds.is_empty() && !engine {
         println!("Nothing to remove.");
         return 0;
     }
 
-    let manifest = crate::uninstall::manifest(&kinds, cache_all);
+    let manifest = crate::uninstall::manifest(&kinds, cache_all, engine);
     let total: u64 = manifest.iter().map(|(_, _, b)| b).sum();
     println!("Will remove:");
     for (kind, path, bytes) in &manifest {
@@ -638,6 +652,13 @@ fn cmd_uninstall(models: Vec<String>, all: bool, cache_all: bool, dry_run: bool,
         );
     }
     println!("Total: {}", crate::models::human_bytes(total));
+    if let Some(note) = crate::uninstall::engine_keep_note(&kinds, engine) {
+        println!("{note}");
+    }
+    if manifest.is_empty() {
+        println!("Nothing to remove.");
+        return 0;
+    }
     if cache_all {
         println!("Shared caches (~/.cache/uv, ~/.cache/pip) are included.");
     }
@@ -656,7 +677,7 @@ fn cmd_uninstall(models: Vec<String>, all: bool, cache_all: bool, dry_run: bool,
         return 2;
     }
     let mut p = PrintProgress;
-    match crate::uninstall::run(&kinds, cache_all, &mut p) {
+    match crate::uninstall::run(&kinds, cache_all, engine, &mut p) {
         Ok(()) => {
             println!("\nUninstalled.");
             let kinds_now: Vec<ModelKind> = ModelKind::ALL
@@ -664,6 +685,11 @@ fn cmd_uninstall(models: Vec<String>, all: bool, cache_all: bool, dry_run: bool,
                 .filter(|k| k.installed())
                 .collect();
             if kinds_now.is_empty() {
+                if !engine && store::root().join("basalt").exists() {
+                    println!(
+                        "The Basalt engine is still installed; `qbot uninstall --engine` removes it."
+                    );
+                }
                 println!(
                     "No models are installed. Run `qbot setup --model muse` or `--model qwen4` when you want one."
                 );

@@ -56,28 +56,54 @@ pub fn cache_paths(kinds: &[ModelKind], cache_all: bool) -> Vec<PathBuf> {
     out.into_iter().filter(|p| p.exists()).collect()
 }
 
-/// The Basalt runtime is shared by both models: it goes only when neither stays installed.
-fn shared_paths(kinds: &[ModelKind]) -> Vec<PathBuf> {
-    let mut needed = ModelKind::ALL
+/// Models that stay on disk because they were not selected for removal.
+fn remaining_kinds(kinds: &[ModelKind]) -> Vec<ModelKind> {
+    ModelKind::ALL
         .into_iter()
-        .filter(|k| !kinds.contains(k) && k.has_files());
-    if needed.next().is_some() {
+        .filter(|k| !kinds.contains(k) && k.has_files())
+        .collect()
+}
+
+/// The shared Basalt runtime goes only when the user asked for it (or `all --engine`) and no
+/// unselected model still needs it.
+fn engine_wanted(engine: bool, remaining: &[ModelKind]) -> bool {
+    engine && remaining.is_empty()
+}
+
+fn engine_paths(kinds: &[ModelKind], engine: bool) -> Vec<PathBuf> {
+    if !engine_wanted(engine, &remaining_kinds(kinds)) {
         return Vec::new();
     }
     let basalt = store::root().join("basalt");
     basalt.exists().then_some(basalt).into_iter().collect()
 }
 
+fn keep_note(engine: bool, remaining: &[ModelKind]) -> Option<String> {
+    if !engine || remaining.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = remaining.iter().map(|k| k.label()).collect();
+    Some(format!(
+        "Basalt is kept: {} still uses it.",
+        names.join(" and ")
+    ))
+}
+
+/// Why `--engine` won't remove the runtime, when another model still needs it.
+pub fn engine_keep_note(kinds: &[ModelKind], engine: bool) -> Option<String> {
+    keep_note(engine, &remaining_kinds(kinds))
+}
+
 /// What would be removed, for a confirmation before anything is deleted.
-pub fn manifest(kinds: &[ModelKind], cache_all: bool) -> Vec<(String, PathBuf, u64)> {
+pub fn manifest(kinds: &[ModelKind], cache_all: bool, engine: bool) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     for t in targets(kinds) {
         for p in &t.paths {
             out.push((t.kind.label().to_string(), p.clone(), models::size_of(p)));
         }
     }
-    for p in shared_paths(kinds) {
-        out.push(("shared".into(), p.clone(), models::size_of(&p)));
+    for p in engine_paths(kinds, engine) {
+        out.push(("engine".into(), p.clone(), models::size_of(&p)));
     }
     for p in cache_paths(kinds, cache_all) {
         out.push(("cache".into(), p.clone(), models::size_of(&p)));
@@ -129,12 +155,28 @@ fn inside(path: &Path, root: &Path) -> bool {
 }
 
 /// Removes the chosen models, their caches and their OpenCode entries.
-pub fn run(kinds: &[ModelKind], cache_all: bool, p: &mut dyn Progress) -> Result<(), String> {
-    if kinds.is_empty() {
+pub fn run(
+    kinds: &[ModelKind],
+    cache_all: bool,
+    engine: bool,
+    p: &mut dyn Progress,
+) -> Result<(), String> {
+    if kinds.is_empty() && !engine {
         return Err("nothing was chosen".into());
     }
     let root = store::root();
     let _lock = setup::Lock::acquire()?;
+    // The engine on its own is not behind a selected profile, so make sure nothing serves from it.
+    if kinds.is_empty() {
+        for prof in Settings::load().profiles.iter().filter(|p| !p.is_remote) {
+            if let Some(pid) = crate::server::find_pid(prof.port, &prof.model) {
+                return Err(format!(
+                    "{} is still running (pid {pid}); stop it with `qbot stop`, then try again.",
+                    prof.name
+                ));
+            }
+        }
+    }
     // Refuse somebody else's Glimmer folders before anything is changed.
     if kinds.contains(&ModelKind::Muse) {
         for dir in [crate::muse::folder(), crate::muse::legacy_folder()] {
@@ -181,14 +223,17 @@ pub fn run(kinds: &[ModelKind], cache_all: bool, p: &mut dyn Progress) -> Result
         }
     }
 
-    // The shared Basalt runtime, only once neither model needs it.
-    for path in shared_paths(kinds) {
+    // The shared Basalt runtime, only when asked for and no other model needs it.
+    if let Some(note) = engine_keep_note(kinds, engine) {
+        p.log(note);
+    }
+    for path in engine_paths(kinds, engine) {
         let bytes = models::size_of(&path);
         match std::fs::remove_dir_all(&path) {
             Ok(()) => {
                 removed += bytes;
                 p.log(format!(
-                    "Removed the shared Basalt runtime {} ({})",
+                    "Removed the Basalt engine {} ({})",
                     path.display(),
                     models::human_bytes(bytes)
                 ));
@@ -274,5 +319,30 @@ mod tests {
         assert_eq!(names.len(), 3);
         assert!(names.iter().all(|n| n.contains("Muse-Glimmer")));
         assert!(names[0].starts_with("models--mehultex--"));
+    }
+
+    #[test]
+    fn the_engine_goes_only_when_asked_and_unused() {
+        let none: [ModelKind; 0] = [];
+        assert!(!engine_wanted(false, &none), "not asked for");
+        assert!(engine_wanted(true, &none), "asked for, nothing else left");
+        assert!(
+            !engine_wanted(true, &[ModelKind::Qwen4]),
+            "Qwen4 still uses it"
+        );
+        assert!(
+            !engine_wanted(true, &[ModelKind::Muse]),
+            "Muse still uses it"
+        );
+    }
+
+    #[test]
+    fn the_keep_note_names_the_model_that_stays() {
+        assert!(!keep_note(true, &[]).is_some());
+        assert!(keep_note(false, &[ModelKind::Qwen4]).is_none());
+        assert_eq!(
+            keep_note(true, &[ModelKind::Qwen4]).unwrap(),
+            "Basalt is kept: Qwen4 35B Unbound still uses it."
+        );
     }
 }
