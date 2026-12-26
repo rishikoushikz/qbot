@@ -331,13 +331,7 @@ impl Server {
             for (k, v) in preset.env() {
                 cmd.env(k, v);
             }
-            for k in [
-                "GLIMMER_MODEL",
-                "GLIMMER_DRAFT",
-                "CHUNK",
-                "CACHE_RAM",
-                "EFFORT",
-            ] {
+            for k in ["GLIMMER_MODEL", "GLIMMER_DRAFT", "CACHE_RAM", "EFFORT"] {
                 cmd.env_remove(k);
             }
             let extra: Vec<&str> = prof.extra_args.split_whitespace().collect();

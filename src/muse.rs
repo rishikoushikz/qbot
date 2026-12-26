@@ -152,16 +152,21 @@ pub enum Preset {
 impl Preset {
     pub fn needs(self) -> u64 {
         match self {
-            Preset::Fast => 14_600,
+            // Measured on a 16 GB RTX 5070 Ti: the engine takes about 14.2 GB with the
+            // drafter loaded. The old 14.6 GB threshold made a normal desktop (1.4 GB)
+            // fall back to Low memory, which disables the drafter and drops speed ~4x.
+            Preset::Fast => 14_250,
             Preset::Low => 12_700,
         }
     }
 
     /// The start script's variables.
-    pub fn env(self) -> [(&'static str, &'static str); 2] {
+    pub fn env(self) -> [(&'static str, &'static str); 3] {
         match self {
-            Preset::Fast => [("KV", "Q4"), ("DRAFT_MAX", "7")],
-            Preset::Low => [("KV", "Q4"), ("DRAFT_MAX", "0")],
+            // 15 proposals is the engine maximum and gives the best speedup with the
+            // 4.0 bpw drafter; 512-token prefill chunks are the engine's 16gb default.
+            Preset::Fast => [("KV", "Q4"), ("DRAFT_MAX", "15"), ("CHUNK", "512")],
+            Preset::Low => [("KV", "Q4"), ("DRAFT_MAX", "0"), ("CHUNK", "256")],
         }
     }
 
@@ -1176,8 +1181,13 @@ mod tests {
     #[test]
     fn presets_follow_free_memory() {
         assert_eq!(choose(Some(18_000)).unwrap(), Preset::Fast);
+        // A 16 GB card with a normal desktop still gets the drafter.
+        assert_eq!(choose(Some(14_445)).unwrap(), Preset::Fast);
+        assert_eq!(choose(Some(14_000)).unwrap(), Preset::Low);
         assert_eq!(choose(Some(13_000)).unwrap(), Preset::Low);
         assert!(choose(Some(8_000)).is_err());
+        assert_eq!(Preset::Fast.env()[1], ("DRAFT_MAX", "15"));
+        assert_eq!(Preset::Low.env()[1], ("DRAFT_MAX", "0"));
     }
 
     #[test]
