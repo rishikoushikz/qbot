@@ -113,6 +113,60 @@ pub fn has_basalt() -> bool {
     root().join("basalt/bin/basalt").is_file()
 }
 
+/// The oldest Basalt that runs the packs qbot installs: Muse Glimmer's dense STQ (`PAIR1`)
+/// pack needs v0.11.0, and it also gives Qwen4 its faster drafting and tool calls.
+pub const BASALT_MIN: (u32, u32, u32) = (0, 11, 0);
+
+pub fn basalt_min_label() -> String {
+    let (a, b, c) = BASALT_MIN;
+    format!("v{a}.{b}.{c}")
+}
+
+/// The installed engine's version, from `basalt --version`.
+pub fn basalt_version() -> Option<(u32, u32, u32)> {
+    let out = Command::new(root().join("basalt/bin/basalt"))
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_basalt_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Reads `v0.11.0` (the form `basalt --version` prints, followed by the commit hash).
+pub fn parse_basalt_version(text: &str) -> Option<(u32, u32, u32)> {
+    let first = text.split_whitespace().next()?;
+    let first = first
+        .strip_prefix('v')
+        .or_else(|| first.strip_prefix('V'))
+        .unwrap_or(first);
+    let mut parts = first.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()
+        .map(|p| p.parse::<u32>().ok())
+        .unwrap_or(Some(0))?;
+    Some((major, minor, patch))
+}
+
+/// Whether the engine on disk is new enough for every pack qbot serves.
+pub fn basalt_ready() -> bool {
+    basalt_version().is_some_and(|v| v >= BASALT_MIN)
+}
+
+/// `v0.11.0`, or a phrase when the binary is missing or its version cannot be read.
+pub fn basalt_version_label() -> String {
+    match basalt_version() {
+        Some((a, b, c)) => format!("v{a}.{b}.{c}"),
+        None if has_basalt() => "an unreadable version".into(),
+        None => "not installed".into(),
+    }
+}
+
 pub fn discover_basalts() -> Vec<String> {
     let dir = root().join("models");
     let mut out = Vec::new();
@@ -208,12 +262,14 @@ pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
             .map(|a| a.rsplit(|b| *b == b'/').next().unwrap_or(a));
         let is_llama = program == Some(b"llama-server");
         // Basalt's launcher is a Python program (`python -m serve.server`) or the `basalt`
-        // binary itself, depending on the release.
+        // binary itself; TabbyAPI runs `python main.py` from its own folder.
+        let is_tabby = program.is_some_and(|p| p.starts_with(b"python"))
+            && parts.iter().any(|a| a.ends_with(b"main.py"));
         let is_basalt_server = program == Some(b"basalt")
             || parts
                 .iter()
                 .any(|a| a.ends_with(b"/bin/basalt") || a.ends_with(b"serve.server"));
-        if !is_llama && !is_basalt_server {
+        if !is_llama && !is_basalt_server && !is_tabby {
             continue;
         }
         let matches_model =
@@ -221,7 +277,12 @@ pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
         let matches_port = parts
             .windows(2)
             .any(|w| w[0] == b"--port" && w[1] == port_str.as_bytes());
-        if matches_model || matches_port {
+        // TabbyAPI takes its port from config.yml, so its folder is the reliable marker.
+        let matches_cwd = std::fs::read_link(e.path().join("cwd"))
+            .ok()
+            .and_then(|c| c.file_name().map(|n| n.to_string_lossy() == needle))
+            .unwrap_or(false);
+        if matches_model || matches_port || matches_cwd {
             return Some(pid);
         }
     }
@@ -330,6 +391,7 @@ impl Server {
 
     pub fn start(&self, ctx_size: u64) -> Result<(), String> {
         let prof = self.profile.lock().unwrap().clone();
+        let ctx_size = crate::models::clamp_ctx(crate::models::kind_of(&prof), ctx_size);
         if prof.is_remote {
             let mut i = self.info.lock().unwrap();
             i.status = Status::Ready;
@@ -364,23 +426,23 @@ impl Server {
             let _ = writeln!(log, "[qbot] {note}");
             let _ = log.flush();
         }
-        let child = if prof.is_glimmer() {
+        let child = if prof.engine() == crate::store::Engine::Exl3 {
             let lacks = crate::muse::missing(&crate::muse::folder());
             if !lacks.is_empty() {
                 return Err(crate::muse::missing_words(&lacks));
             }
+            // The context is a config value in TabbyAPI, so it is written before every start.
+            crate::muse::write_config(ctx_size)?;
             let script = crate::store::root().join(prof.script_rel());
             let mut cmd = Command::new(&script);
             cmd.current_dir(crate::muse::folder())
-                .env("CTX", ctx_size.to_string())
                 .env("PORT", prof.port.to_string());
-            cmd.env_remove("GLIMMER_PACK");
             let extra: Vec<&str> = prof.extra_args.split_whitespace().collect();
             cmd.args(extra);
             let _ = writeln!(
                 log,
-                "[qbot] Muse Glimmer starts on Basalt ({} pack)",
-                crate::models::human_bytes(crate::muse::MODEL_BYTES)
+                "[qbot] Muse Glimmer starts on TabbyAPI (EXL3 3.0 bpw, {} ctx)",
+                ctx_size
             );
             let _ = log.flush();
             cmd.stdin(Stdio::null())
@@ -388,7 +450,12 @@ impl Server {
                 .stderr(log2)
                 .process_group(0)
                 .spawn()
-                .map_err(|e| format!("couldn't start Glimmer: {e}"))?
+                .map_err(|e| format!("couldn't start TabbyAPI: {e}"))?
+        } else if prof.engine() == crate::store::Engine::Glimmer {
+            return Err(
+                "Muse Glimmer moved from Basalt to TabbyAPI — run `qbot setup --model muse` to install it."
+                    .into(),
+            );
         } else if prof.engine() == crate::store::Engine::Basalt {
             Command::new(root().join(prof.script_rel()))
                 .env("CTX", ctx_size.to_string())
@@ -655,4 +722,29 @@ pub fn tail_log(max_lines: usize) -> String {
     }
     let lines: Vec<&str> = s.lines().collect();
     lines[lines.len().saturating_sub(max_lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_version_basalt_prints() {
+        assert_eq!(
+            parse_basalt_version("v0.11.0 (14a54d7236)\n"),
+            Some((0, 11, 0))
+        );
+        assert_eq!(parse_basalt_version("0.10.2"), Some((0, 10, 2)));
+        assert_eq!(parse_basalt_version("v0.11"), Some((0, 11, 0)));
+        assert_eq!(parse_basalt_version("garbage"), None);
+        assert_eq!(parse_basalt_version(""), None);
+    }
+
+    #[test]
+    fn the_minimum_engine_is_the_first_with_dense_stq() {
+        assert_eq!(BASALT_MIN, (0, 11, 0));
+        assert!((0, 10, 0) < BASALT_MIN);
+        assert!((0, 11, 0) >= BASALT_MIN);
+        assert!((1, 0, 0) >= BASALT_MIN);
+    }
 }

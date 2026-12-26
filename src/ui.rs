@@ -99,10 +99,12 @@ impl App {
     fn new() -> Self {
         let s = Settings::load();
         let prof = s.profile().clone();
-        let ctx_sel = if server::CTX_CHOICES.iter().any(|c| c.0 == s.ctx) {
+        let kind = crate::models::kind_of(&prof);
+        let choices = crate::models::ctx_choices(kind);
+        let ctx_sel = if choices.iter().any(|c| c.0 == s.ctx) {
             s.ctx
         } else {
-            131072
+            crate::models::default_ctx(kind)
         };
         let server = Server::new(prof, ctx_sel);
         Self {
@@ -266,8 +268,12 @@ impl App {
             return;
         }
         self.settings.active_profile = idx;
-        self.settings.save();
         let prof = self.settings.profile().clone();
+        let kind = crate::models::kind_of(&prof);
+        // Keep a saved or custom context inside what the active model serves.
+        self.ctx_sel = crate::models::clamp_ctx(kind, self.ctx_sel);
+        self.settings.ctx = self.ctx_sel;
+        self.settings.save();
         let was_running = self.running();
         if was_running {
             self.server.stop();
@@ -462,9 +468,13 @@ fn handle_key(app: &mut App, code: KeyCode) {
             KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
             KeyCode::Char('s') => app.start_model(),
             KeyCode::Char('x') => app.stop_model(),
-            KeyCode::Char('1') => app.pick_ctx(131072),
-            KeyCode::Char('2') => app.pick_ctx(196608),
-            KeyCode::Char('3') => app.pick_ctx(262144),
+            KeyCode::Char(c @ '1'..='3') => {
+                let kind = crate::models::kind_of(&app.settings.profile());
+                let idx = (c as u8 - b'1') as usize;
+                if let Some((n, _, _)) = crate::models::ctx_choices(kind).get(idx) {
+                    app.pick_ctx(*n);
+                }
+            }
             KeyCode::Char('o') => app.open_picker(),
             KeyCode::Tab => app.open_model_picker(),
             KeyCode::Char('l') => {
@@ -714,7 +724,7 @@ fn render(f: &mut Frame, app: &mut App) {
     f.render_widget(gauge, rows[1]);
 
     // context selector + hints + message
-    let seg = |key: u8, n: u64, label: &str| {
+    let seg = |key: char, n: u64, label: &str| {
         Span::styled(
             format!(" [{key}] {label} "),
             if app.ctx_sel == n {
@@ -724,6 +734,17 @@ fn render(f: &mut Frame, app: &mut App) {
             },
         )
     };
+    let kind = crate::models::kind_of(&app.settings.profile());
+    let mut ctx_row = vec![Span::raw(" ctx: ")];
+    for (i, (n, label, _)) in crate::models::ctx_choices(kind).iter().enumerate() {
+        if i > 0 {
+            ctx_row.push(Span::raw(" "));
+        }
+        ctx_row.push(seg((b'1' + i as u8) as char, *n, label));
+    }
+    ctx_row.push(Span::raw(
+        "  s start · x stop · o OpenCode · Tab model · l log · u install · U uninstall · q quit",
+    ));
     let msg = if app.msg.is_empty() {
         " ".to_string()
     } else {
@@ -731,15 +752,7 @@ fn render(f: &mut Frame, app: &mut App) {
     };
     f.render_widget(
         Paragraph::new(vec![
-            Line::from(vec![
-                Span::raw(" ctx: "),
-                seg(1, 131072, "128K"),
-                Span::raw(" "),
-                seg(2, 196608, "192K"),
-                Span::raw(" "),
-                seg(3, 262144, "256K"),
-                Span::raw("  s start · x stop · o OpenCode · Tab model · l log · u install · U uninstall · q quit"),
-            ]),
+            Line::from(ctx_row),
             Line::from(Span::styled(msg, Style::default().fg(Color::Yellow))),
         ]),
         rows[2],

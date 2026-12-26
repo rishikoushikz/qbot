@@ -31,12 +31,14 @@ pub fn targets(kinds: &[ModelKind]) -> Vec<Target> {
         .collect()
 }
 
-/// The Hugging Face cache folders the Muse releases use (the current Basalt pack, then the two
-/// pre-Basalt repositories an upgrade may still carry).
-fn muse_cache_names() -> [&'static str; 3] {
+/// The Hugging Face cache folders the Muse releases use (the current EXL3 pack and its
+/// drafter, then the Basalt packs and the pre-Basalt drafter an upgrade may still carry).
+fn muse_cache_names() -> [&'static str; 5] {
     [
-        "models--mehultex--Muse-Glimmer-1.5-30B-Uncensored-Basalt",
         "models--Honkware--Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw",
+        "models--Honkware--Muse-Glimmer-1.5-30B-assistant-exl3-3.0bpw",
+        "models--nokeepai--Muse-Glimmer-1.5-30B-Unbound-Basalt",
+        "models--mehultex--Muse-Glimmer-1.5-30B-Uncensored-Basalt",
         "models--aktor-lab--Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed",
     ]
 }
@@ -179,7 +181,9 @@ pub fn run(
     }
     // Refuse somebody else's Glimmer folders before anything is changed.
     if kinds.contains(&ModelKind::Muse) {
-        for dir in [crate::muse::folder(), crate::muse::legacy_folder()] {
+        let mut dirs = vec![crate::muse::folder()];
+        dirs.extend(crate::muse::legacy_paths());
+        for dir in dirs {
             if dir.exists() && !crate::muse::owns(&dir) {
                 return Err(format!(
                     "{} wasn't made by qbot (no {}). Move it away yourself, then uninstall.",
@@ -316,9 +320,9 @@ mod tests {
     #[test]
     fn cache_list_names_the_muse_repositories() {
         let names = muse_cache_names();
-        assert_eq!(names.len(), 3);
+        assert_eq!(names.len(), 5);
         assert!(names.iter().all(|n| n.contains("Muse-Glimmer")));
-        assert!(names[0].starts_with("models--mehultex--"));
+        assert!(names[0].starts_with("models--Honkware--Muse-Glimmer-1.5-30B-Uncensored-exl3"));
     }
 
     #[test]

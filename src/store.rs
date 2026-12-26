@@ -10,14 +10,16 @@ pub fn models_dir() -> PathBuf {
 }
 
 /// Which engine runs a local model. Older settings files have no `engine` field: they were
-/// written when qbot only knew Basalt, so `Basalt` is the default. `Glimmer` marks Muse
-/// Glimmer's own Basalt server (its pack, launcher and port) rather than Qwen4's.
+/// written when qbot only knew Basalt, so `Basalt` is the default. `Glimmer` marks the old
+/// Basalt build of Muse Glimmer (kept so its folder and profile can be migrated); `Exl3`
+/// marks the current TabbyAPI/ExLlamaV3 build.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     #[default]
     Basalt,
     Glimmer,
+    Exl3,
     Llama,
 }
 
@@ -73,18 +75,21 @@ impl ModelProfile {
         }
         match self.engine {
             Engine::Glimmer => Engine::Glimmer,
+            Engine::Exl3 => Engine::Exl3,
             _ if self.use_script => Engine::Basalt,
             _ => Engine::Llama,
         }
     }
 
+    /// Whether this profile is Muse Glimmer, on either engine.
     pub fn is_glimmer(&self) -> bool {
-        self.engine() == Engine::Glimmer
+        matches!(self.engine(), Engine::Glimmer | Engine::Exl3)
     }
 
     /// The launcher, relative to `~/local-llm`.
     pub fn script_rel(&self) -> &'static str {
         match self.engine() {
+            Engine::Exl3 => "tabbyapi/start-tabby.sh",
             Engine::Glimmer => "glimmer-basalt/start-glimmer.sh",
             Engine::Basalt => "start-server.sh",
             Engine::Llama => "",

@@ -1,6 +1,6 @@
 //! Headless installer for NVIDIA RTX 50-series (Blackwell): installs uv, Basalt (latest
-//! Linux x64), CUDA 13 cuBLAS (no sudo needed), the Qwen4 and/or Muse Glimmer Basalt packs,
-//! and wires OpenCode to the local endpoints.
+//! Linux x64) and CUDA 13 cuBLAS for Qwen4, TabbyAPI/ExLlamaV3 for Muse Glimmer, the chosen
+//! model packs, and wires OpenCode to the local endpoints.
 use crate::server;
 use crate::store::{ModelProfile, root};
 use std::os::unix::fs::PermissionsExt;
@@ -165,7 +165,7 @@ pub fn run_setup(
 
     if opts.models.contains(&ModelKind::Qwen4) {
         let mut prof = run_qwen4(cancel, opts.ctx_size, opts.ram_gb, p)?;
-        prof.default_ctx = opts.ctx_size;
+        prof.default_ctx = crate::models::clamp_ctx(ModelKind::Qwen4, opts.ctx_size);
         profiles.push(prof);
         persist_profiles(&profiles, &opts.models);
     }
@@ -213,7 +213,7 @@ pub fn run_setup(
                 "local",
                 "qwen4-unbound",
                 "Qwen4 35B-A3B Unbound (NVFP4)",
-                opts.ctx_size,
+                crate::models::clamp_ctx(ModelKind::Qwen4, opts.ctx_size),
             );
             p.log("Added the Basalt provider to ~/.config/opencode/opencode.json (existing settings preserved).".into());
         }
@@ -223,8 +223,8 @@ pub fn run_setup(
                 &format!("http://127.0.0.1:{}/v1", crate::muse::PORT),
                 "local",
                 "glimmer",
-                "Muse Glimmer 1.5 30B (Local)",
-                opts.ctx_size.max(32768),
+                "Muse Glimmer 1.5 30B Uncensored (EXL3)",
+                crate::models::clamp_ctx(ModelKind::Muse, opts.ctx_size.max(32768)),
             );
             p.log("Added the Glimmer provider to ~/.config/opencode/opencode.json (existing settings preserved).".into());
         }
@@ -293,7 +293,10 @@ fn persist_profiles(profiles: &[ModelProfile], kinds: &[crate::models::ModelKind
         settings.profiles.retain(|p| !kind.owns_profile(p));
     }
     for prof in profiles {
-        settings.profiles.retain(|p| p.name != prof.name);
+        // Replace the entry an older pack left behind (its name and pack path differ), so an
+        // upgrade leaves exactly one profile per model.
+        let kind = crate::models::kind_of(prof);
+        settings.profiles.retain(|p| !kind.owns_profile(p));
         settings.profiles.push(prof.clone());
     }
     for kind in kinds {
@@ -348,14 +351,10 @@ fn run_qwen4(
     let uv_bin = ensure_uv(p)?;
     check_cancel()?;
 
-    // 2. Install Basalt (latest Linux x64) + uv sync
-    if !server::has_basalt() {
-        p.step("2/5 · Installing Basalt engine…".into());
-        p.progress(0.06, "Fetching latest Basalt Linux x64 release…".into());
-        install_basalt(cancel, &uv_bin, p)?;
-    } else {
-        p.log("Basalt engine already installed.".into());
-    }
+    // 2. Install Basalt (latest Linux x64) + uv sync, or upgrade one that is too old
+    p.step("2/5 · Installing or updating the Basalt engine…".into());
+    p.progress(0.06, "Checking the Basalt release…".into());
+    ensure_basalt(cancel, &uv_bin, p)?;
     check_cancel()?;
 
     // 3. Ensure CUDA 13 cuBLAS libraries exist in ~/local-llm/basalt/lib
@@ -502,8 +501,8 @@ pub fn merge_opencode_for(profile: &ModelProfile, ctx_size: u64) {
             &base_url,
             key,
             "glimmer",
-            "Muse Glimmer 1.5 30B (Local)",
-            ctx_size.max(32768),
+            "Muse Glimmer 1.5 30B Uncensored (EXL3)",
+            crate::models::clamp_ctx(crate::models::ModelKind::Muse, ctx_size.max(32768)),
         );
     } else {
         let api_key = if profile.api_key.trim().is_empty() {
@@ -631,10 +630,16 @@ fn merge_opencode_at(
         }
         let glimmer_url = format!("http://127.0.0.1:{}/v1", crate::muse::PORT);
         let basalt_url = format!("http://127.0.0.1:{}/v1", crate::server::PORT);
-        if let Some(settings) = basalt.get_mut("settings").and_then(|s| s.as_object_mut())
-            && settings.get("baseURL").and_then(|u| u.as_str()) == Some(glimmer_url.as_str())
-        {
-            settings.insert("baseURL".into(), serde_json::json!(basalt_url));
+        // 8099 was Glimmer's port on the Basalt and C++ engines.
+        let legacy_glimmer_url = "http://127.0.0.1:8099/v1";
+        if let Some(settings) = basalt.get_mut("settings").and_then(|s| s.as_object_mut()) {
+            let url = settings
+                .get("baseURL")
+                .and_then(|u| u.as_str())
+                .unwrap_or_default();
+            if url == glimmer_url || url == legacy_glimmer_url {
+                settings.insert("baseURL".into(), serde_json::json!(basalt_url));
+            }
         }
     }
 
@@ -700,6 +705,35 @@ fn save_json(path: &Path, value: &serde_json::Value) {
         if std::fs::write(&tmp, pretty).is_ok() {
             let _ = std::fs::rename(tmp, path);
         }
+    }
+}
+
+/// Installs Basalt, or upgrades it when the one on disk is older than the packs need.
+pub(crate) fn ensure_basalt(
+    cancel: &Arc<AtomicBool>,
+    uv_bin: &Path,
+    p: &mut dyn Progress,
+) -> Result<(), String> {
+    match server::basalt_version() {
+        Some(v) if v >= server::BASALT_MIN => {
+            p.log(format!("Basalt engine v{}.{}.{} ready.", v.0, v.1, v.2));
+            Ok(())
+        }
+        Some(v) => {
+            p.log(format!(
+                "Basalt v{}.{}.{} is older than {} (needed for the Glimmer STQ pack); upgrading…",
+                v.0,
+                v.1,
+                v.2,
+                server::basalt_min_label()
+            ));
+            install_basalt(cancel, uv_bin, p)
+        }
+        None if server::has_basalt() => {
+            p.log("Couldn't read the Basalt engine's version; reinstalling…".into());
+            install_basalt(cancel, uv_bin, p)
+        }
+        None => install_basalt(cancel, uv_bin, p),
     }
 }
 
@@ -781,7 +815,21 @@ pub(crate) fn install_basalt(
     if !st.success() {
         return Err("uv sync failed inside Basalt directory".into());
     }
-    p.log("Basalt engine installed.".into());
+    match server::basalt_version() {
+        Some(v) if v >= server::BASALT_MIN => {
+            p.log(format!("Basalt engine v{}.{}.{} installed.", v.0, v.1, v.2));
+        }
+        Some(v) => {
+            return Err(format!(
+                "Basalt v{}.{}.{} was installed, but {} or newer is needed for these packs.",
+                v.0,
+                v.1,
+                v.2,
+                server::basalt_min_label()
+            ));
+        }
+        None => return Err("Basalt was installed but its version could not be read".into()),
+    }
     Ok(())
 }
 

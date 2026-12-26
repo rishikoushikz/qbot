@@ -12,7 +12,7 @@ use crate::store::{self, Settings};
 #[command(
     name = "qbot",
     version,
-    about = "Terminal control for the local Basalt model server"
+    about = "Terminal control for local model servers (Basalt and TabbyAPI)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -64,7 +64,7 @@ enum Cmd {
         #[arg(short, long)]
         restart: bool,
     },
-    /// Run the one-click installer (Qwen4 and Muse Glimmer on Basalt, OpenCode)
+    /// Run the one-click installer (Qwen4 on Basalt, Muse Glimmer on TabbyAPI, OpenCode)
     Setup {
         #[arg(long)]
         ctx: Option<String>,
@@ -74,7 +74,7 @@ enum Cmd {
         /// Say what would be installed, change nothing
         #[arg(long)]
         dry_run: bool,
-        /// Install the Basalt engine and CUDA 13 cuBLAS only (no model download)
+        /// Install TabbyAPI + ExLlamaV3 (or Basalt for Qwen4) only, no model download
         #[arg(long)]
         engine_only: bool,
         /// Don't ask, install everything including OpenCode
@@ -108,6 +108,8 @@ enum Cmd {
 fn parse_ctx(s: &str) -> Option<u64> {
     let low = s.trim().to_lowercase();
     match low.as_str() {
+        "32k" => Some(32768),
+        "64k" => Some(65536),
         "128k" => Some(131072),
         "192k" => Some(196608),
         "256k" => Some(262144),
@@ -118,6 +120,7 @@ fn parse_ctx(s: &str) -> Option<u64> {
 pub fn ctx_label(n: u64) -> &'static str {
     server::CTX_CHOICES
         .iter()
+        .chain(crate::muse::CTX_CHOICES.iter())
         .find(|c| c.0 == n)
         .map(|c| c.1)
         .unwrap_or("custom")
@@ -250,7 +253,19 @@ fn cmd_start(ctx: Option<String>, wait: bool) -> i32 {
         println!("Active profile is remote — nothing to start.");
         return 0;
     }
-    let size = ctx.as_deref().and_then(parse_ctx).unwrap_or(s.ctx);
+    let kind = crate::models::kind_of(&prof);
+    let requested = ctx
+        .as_deref()
+        .and_then(parse_ctx)
+        .unwrap_or(crate::models::clamp_ctx(kind, s.ctx));
+    let size = crate::models::clamp_ctx(kind, requested);
+    if size != requested {
+        println!(
+            "{} tops out at {} ctx — starting with that.",
+            prof.name,
+            ctx_label(crate::models::max_ctx(kind))
+        );
+    }
     if let Some(pid) = server::find_pid(prof.port, &prof.model) {
         println!("Model is already running (pid {pid}).");
         return 0;
@@ -322,10 +337,12 @@ fn cmd_status(watch: bool) -> i32 {
 
 fn cmd_ctx(size: &str, restart: bool) -> i32 {
     let Some(n) = parse_ctx(size) else {
-        eprintln!("error: use 128k, 192k, 256k or a raw token count");
+        eprintln!("error: use 32k, 64k, 128k, 192k, 256k or a raw token count");
         return 1;
     };
     let mut s = Settings::load();
+    let kind = crate::models::kind_of(&s.profile());
+    let n = crate::models::clamp_ctx(kind, n);
     s.ctx = n;
     s.save();
     println!("Context set to {}.", ctx_label(n));
@@ -528,7 +545,7 @@ fn cmd_setup(
         return match crate::muse::install_engine_only(&cancel, &mut PrintProgress) {
             Ok(()) => {
                 println!(
-                    "\nThe Basalt engine is ready. Run `qbot setup --model muse` to fetch the pack."
+                    "\nTabbyAPI with ExLlamaV3 is ready. Run `qbot setup --model muse` to fetch the EXL3 pack."
                 );
                 0
             }
@@ -786,25 +803,35 @@ fn cmd_doctor() -> i32 {
         ),
     );
     row(
+        "Basalt engine",
+        server::basalt_ready(),
+        format!(
+            "{} ({} or newer needed for both packs)",
+            server::basalt_version_label(),
+            server::basalt_min_label()
+        ),
+    );
+    row(
         "OpenCode",
         setup::has_opencode(),
         "coding agent (optional for the CLI)".into(),
     );
 
-    let qwen = setup::has_cublas13() && server::has_basalt() && setup::has_basalt_model();
+    let qwen = setup::has_cublas13() && server::basalt_ready() && setup::has_basalt_model();
     info(
         "Qwen4",
         qwen,
         if qwen {
             "Basalt, cuBLAS 13 and the model are ready".into()
+        } else if setup::has_basalt_model() && !server::basalt_ready() {
+            format!(
+                "the engine is {}; {} or newer is needed: qbot setup --model qwen4",
+                server::basalt_version_label(),
+                server::basalt_min_label()
+            )
         } else {
             "not installed: qbot setup --model qwen4".into()
         },
-    );
-    info(
-        "  Basalt",
-        server::has_basalt(),
-        "~/local-llm/basalt/bin/basalt".into(),
     );
     info(
         "  cuBLAS 13",
@@ -831,7 +858,7 @@ fn cmd_doctor() -> i32 {
         },
     );
     for check in crate::muse::checks() {
-        // Basalt and cuBLAS are already reported above, with Qwen4's rows.
+        // The GPU and the Basalt engine are already reported above (Qwen4's rows).
         if matches!(check.name, "GPU" | "Basalt engine" | "CUDA 13 cuBLAS") {
             continue;
         }
@@ -839,10 +866,12 @@ fn cmd_doctor() -> i32 {
         info(&label, check.ok, check.detail);
     }
 
+    let any_files =
+        crate::models::ModelKind::ALL.iter().any(|k| k.has_files()) || setup::has_basalt_model();
     if ok && (qwen || muse) {
         println!("\nAll good.");
         0
-    } else if !qwen && !muse {
+    } else if !any_files {
         println!("\nNo model is installed. Run `qbot setup --model qwen4` or `--model muse`.");
         1
     } else if !ok {

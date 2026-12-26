@@ -3,13 +3,13 @@
 # qbot
 
 **A terminal-only control panel for a local AI studio on NVIDIA RTX 50-Series (Blackwell) GPUs.**  
-Two models to choose from: **[Qwen4-35B-A3B Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt)** or **[Muse Glimmer 1.5 30B Uncensored](https://huggingface.co/mehultex/Muse-Glimmer-1.5-30B-Uncensored-Basalt)**, both as **[Basalt](https://github.com/jesdga95/basalt)** NVFP4 packs — wired to **[OpenCode v2](https://opencode.ai)**, installed and removed from your terminal.
+Two models to choose from: **[Qwen4-35B-A3B Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt)** on **[Basalt](https://github.com/jesdga95/basalt)**, or **[Muse Glimmer 1.5 30B Uncensored](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw)** as an EXL3 pack on **TabbyAPI/ExLlamaV3** — wired to **[OpenCode v2](https://opencode.ai)**, installed and removed from your terminal.
 
 [![CI](https://github.com/rishikoushikz/qbot/actions/workflows/ci.yml/badge.svg)](https://github.com/rishikoushikz/qbot/actions/workflows/ci.yml)
 ![RTX 50-Series](https://img.shields.io/badge/GPU-NVIDIA%20RTX%2050--Series%20(Blackwell)-76b900?style=flat-square)
-![Engine](https://img.shields.io/badge/Engine-Basalt%20NVFP4-b4a1db?style=flat-square)
+![Engine](https://img.shields.io/badge/Engine-Basalt%20%2B%20TabbyAPI-b4a1db?style=flat-square)
 ![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20Unbound-e58fbd?style=flat-square)
-![Model](https://img.shields.io/badge/Model-Muse%20Glimmer%201.5%2030B-b4a1db?style=flat-square)
+![Model](https://img.shields.io/badge/Model-Muse%20Glimmer%201.5%2030B%20Uncensored-b4a1db?style=flat-square)
 ![Linux](https://img.shields.io/badge/OS-CachyOS%20%2F%20Arch%20%2F%20Linux%20x64-63c895?style=flat-square)
 ![Interface](https://img.shields.io/badge/UI-Terminal%20TUI%20%2B%20CLI-63c895?style=flat-square)
 
@@ -33,9 +33,9 @@ Running local AI used to mean choosing between *smart* and *fast* — or crushin
 > **What does 300+ tok/s actually feel like?**  
 > Multi-file refactors, long reasoning chains, and full code explanations appear almost instantaneously — all 100% offline, private, and free on your own GPU.
 
-### Or: Muse Glimmer 1.5 30B Uncensored
+### Or: Muse Glimmer 1.5 30B Uncensored (EXL3)
 
-Meta's 30B open-weights model as a single 19.3 GB Basalt NVFP4 pack, with its refusals removed by directional ablation: 262K context, image and video input, tool use and Meta's DFlash 2 drafter for speed. It runs on the **same Basalt engine as Qwen4** — no CUDA toolkit and no build step — and qbot verifies the pack's SHA-256, resumes a cut-off download and starts it on port 8099, with Qwen4 and Glimmer able to live side by side and switch with `Tab`.
+Meta's 30B dense multimodal model as Honkware's **EXL3 SC 3.0 bpw** build of the uncensored OpenUncensored fine-tune: **14.6 GB model + 1.3 GB DFlash 2 drafter**, served by **TabbyAPI + ExLlamaV3 1.7.6** (prebuilt wheels, no CUDA toolkit), with image input, OpenAI-style tool calling, and **up to 256K context on a 16 GB card** via TabbyAPI's Q8 KV cache plus a 6 GiB host-RAM K/V second tier. Measured against its BF16 reference on wiki2: mean KL 0.0626, PPL +3.90% — essentially tied with the STQ 3.00 Basalt pack (0.0638), but on the abliterated base. Runs on port 8100 next to Qwen4 and switches with `Tab`.
 
 ---
 
@@ -62,16 +62,16 @@ qbot setup --model all --yes  # both models
 `qbot setup` handles everything with live progress and logs:
 
 - **Qwen4**: installs `uv` + latest Basalt (Linux x64 Blackwell build), fetches CUDA 13 cuBLAS directly from PyPI into `~/local-llm/basalt/lib/` (**no `sudo`, no CUDA toolkit**), downloads `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (~32 GiB, resumable), and auto-tunes context/RAM (`64K` on 12 GB, `128K` on 16 GB+, `--ple-io direct` and a 2 GiB resident-expert cap under 64 GB RAM).
-- **Muse Glimmer**: makes sure Basalt and CUDA 13 cuBLAS are there (shared with Qwen4), downloads `Muse-Glimmer-1.5-30B-Uncensored-NVFP4.basalt` from Hugging Face at a pinned revision (~19.3 GB, SHA-256 checked and resumable), and starts it on port 8099 with `--kv int8` and `--vision dynamic` — the DFlash 2 drafter and the vision tower are inside the pack. It needs a **16 GB RTX 50-series card**; no CUDA toolkit or C++ compiler, and `qbot doctor` names exactly what is missing.
+- **Muse Glimmer**: installs TabbyAPI at a pinned commit into `~/local-llm/tabbyapi` with its own Python 3.12 venv and ExLlamaV3 1.7.6 wheels (CUDA 13.2 / torch 2.11, ~4 GB), downloads Honkware's `Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw` (~14.6 GB, SHA-256 checked and resumable) plus the `assistant-exl3-3.0bpw` DFlash 2 drafter (~1.3 GB), and serves it on port **8100** with Q8 KV, a 6 GiB host-RAM K/V second tier (`sysmem_kv_cache: 6144`) and vision offload. It needs a **16 GB RTX 50-series card**; no CUDA toolkit or C++ compiler, and `qbot doctor` names exactly what is missing.
 - **OpenCode v2** is installed once and both models are merged into `~/.config/opencode/opencode.json` as providers `basalt` and `glimmer` (**existing providers, MCP servers and settings are preserved** — switch anytime with `/models`).
 
-Pinned facts (so an install is repeatable): Muse Glimmer is `mehultex/Muse-Glimmer-1.5-30B-Uncensored-Basalt` at `01e5f34c…`, one pack of 19,307,681,452 bytes with SHA-256 `af01bf2e…`; Basalt comes from its latest release. The packs are Apache 2.0 with Meta's usage policy; Basalt is AGPL-3.
+Pinned facts (so an install is repeatable): Muse Glimmer is `Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw` at `b61140db…` (14,561,177,888 bytes across 10 files, shards SHA-256 `0e63731f…`/`6e916270…`) and its drafter at `0bf84e09…` (1,387,982,328-byte `model.safetensors`, SHA-256 `395c4c6d…`); TabbyAPI comes from commit `e3fead4f…` with the ExLlamaV3 1.7.6 `cu13` wheel set (CUDA 13.2, torch 2.11). The packs are Apache 2.0 with Meta's usage policy; TabbyAPI is AGPL-3, ExLlamaV3 MIT.
 
 Useful installer flags:
 
 ```bash
-qbot setup --model muse --dry-run     # check GPU/cuBLAS/disk and show the plan
-qbot setup --model muse --engine-only # install Basalt + cuBLAS before the ~19 GB download
+qbot setup --model muse --dry-run     # check GPU/disk and show the plan
+qbot setup --model muse --engine-only # install TabbyAPI + ExLlamaV3 before the ~16 GB download
 ```
 
 State lives in `~/local-llm/` (same `panel-state.json` format as before).
@@ -113,27 +113,28 @@ qbot profiles                      # list saved model profiles (* = active)
 qbot use <name|index> [--restart]  # switch the active model/profile
 qbot setup [--ctx 128k] [--yes] [--model qwen4|muse|all]   # install
 qbot setup --model muse --dry-run  # check requirements, change nothing
-qbot setup --model muse --engine-only                      # install Basalt + cuBLAS only
+qbot setup --model muse --engine-only                      # install TabbyAPI + ExLlamaV3 only
 qbot uninstall qwen4|muse|all [--engine] [--cache-all] [--dry-run] [--yes]
-qbot doctor                        # check GPU / RAM / CUDA / engines / models / OpenCode
+qbot doctor                        # check GPU / RAM / engines / models / OpenCode
 ```
 
 ### Uninstall
 
 `qbot uninstall` (or `U` in the TUI) removes exactly what qbot installed:
 
-- the model pack (the drafter is inside it), qbot's own model folders and any resumable `.part` downloads;
+- the model pack and (for Muse Glimmer) its DFlash 2 drafter, TabbyAPI's venv and qbot's folders, plus any resumable `.part` downloads;
 - the model's profile from `panel-state.json` and its entry from `opencode.json`
   (a `.bak` is kept; other providers and settings are untouched);
 - model caches (Hugging Face). Add `--cache-all` to also clear `~/.cache/uv` and `~/.cache/pip`.
 
-The shared Basalt engine (`~/local-llm/basalt` with its cuBLAS and venv) is **kept by default**.
-Add `--engine` (or tick `e` in the TUI) to remove it too — only when no model is left; if another
-model still uses it, qbot says so and keeps it.
+The shared Basalt engine (`~/local-llm/basalt` with its cuBLAS and venv) is **kept by default** —
+it only runs Qwen4. Muse Glimmer's TabbyAPI install lives in its own `~/local-llm/tabbyapi` folder
+and is removed with the model. Add `--engine` (or tick `e` in the TUI) to remove Basalt too — only
+when no model is left; if Qwen4 still uses it, qbot says so and keeps it.
 
 ```bash
-qbot uninstall all --engine   # both models and the shared Basalt engine
-qbot uninstall --engine       # only the engine, when no model is installed
+qbot uninstall all --engine   # both models, TabbyAPI and the shared Basalt engine
+qbot uninstall --engine       # only the engines, when no model is installed
 ```
 
 Chats, `server.log`, the qbot binary and everything outside `~/local-llm` are left alone. A folder
@@ -148,11 +149,11 @@ before anything is deleted.
 | :--- | :--- |
 | **GPU** | NVIDIA **RTX 50-Series (Blackwell, `sm_120+`)** — RTX 5070 / 5070 Ti / 5080 / 5090 |
 | **Driver** | NVIDIA R580+ (CUDA 13+ compatible) |
-| **VRAM** | 16 GB (Muse Glimmer's pack needs it all-in; Qwen4 scales down to 12 GB with n-gram streaming) |
+| **VRAM** | 16 GB for Muse Glimmer's EXL3 pack with its drafter; Qwen4 scales down to 12 GB with n-gram streaming |
 | **OS** | Linux x86-64 with glibc 2.38+ (CachyOS, Arch, Fedora, Ubuntu 24.04+) |
 | **RAM** | 32 GB recommended (16 GB works with automatic SSD n-gram streaming) |
-| **Storage** | ~40 GB for Qwen4, ~21 GB for Muse Glimmer |
-| **Toolchain** | None beyond `curl` and `uv` (qbot installs Basalt and CUDA 13 cuBLAS itself, no `sudo`, no CUDA toolkit) |
+| **Storage** | ~40 GB for Qwen4, ~21 GB for Muse Glimmer (model, drafter, TabbyAPI + venv) |
+| **Toolchain** | None beyond `curl` and `uv` (qbot installs Basalt + cuBLAS and TabbyAPI + ExLlamaV3 wheels itself, no `sudo`, no CUDA toolkit) |
 
 ---
 

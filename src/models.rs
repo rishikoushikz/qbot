@@ -1,7 +1,8 @@
 //! The models qbot can install: what each one is, how big it is and whether it's here.
 //!
-//! Both models run on Basalt (`~/local-llm/basalt`): Qwen4 from `~/local-llm/models`, Muse
-//! Glimmer 1.5 30B from its own `~/local-llm/glimmer-basalt` folder (see [`crate::muse`]).
+//! Qwen4 runs on Basalt (`~/local-llm/basalt`) from `~/local-llm/models`. Muse Glimmer 1.5
+//! 30B runs as an EXL3 pack on TabbyAPI/ExLlamaV3 in `~/local-llm/tabbyapi` (see
+//! [`crate::muse`]).
 use crate::muse;
 use crate::server;
 use crate::store::{self, Engine, ModelProfile};
@@ -19,14 +20,14 @@ impl ModelKind {
     pub fn label(self) -> &'static str {
         match self {
             ModelKind::Qwen4 => "Qwen4 35B Unbound",
-            ModelKind::Muse => "Muse Glimmer 1.5 30B",
+            ModelKind::Muse => "Muse Glimmer 1.5 30B Uncensored",
         }
     }
 
     pub fn blurb(self) -> &'static str {
         match self {
             ModelKind::Qwen4 => "Basalt engine · NVFP4 · ~34 GB · fast coding",
-            ModelKind::Muse => "Basalt engine · NVFP4 · ~19 GB · drafter bundled",
+            ModelKind::Muse => "TabbyAPI · EXL3 3.0 · ~14.6 GB · 256K on a 16 GB card",
         }
     }
 
@@ -34,7 +35,7 @@ impl ModelKind {
     pub fn approx_bytes(self) -> u64 {
         match self {
             ModelKind::Qwen4 => 36_500_000_000,
-            ModelKind::Muse => 21_500_000_000,
+            ModelKind::Muse => crate::muse::DISK_BYTES,
         }
     }
 
@@ -77,9 +78,11 @@ impl ModelKind {
                 out
             }
             ModelKind::Muse => {
-                // The Basalt engine itself is shared with Qwen4; uninstall keeps it while the
-                // other model still needs it. The pre-Basalt engine folder is ours to reclaim.
-                vec![muse::folder(), muse::legacy_folder()]
+                // TabbyAPI, its venv, the EXL3 pack and the drafter all live in one folder;
+                // the Basalt and C++ engine folders an upgrade left behind are ours to reclaim.
+                let mut out = vec![muse::folder()];
+                out.extend(muse::legacy_paths());
+                out
             }
         }
     }
@@ -107,6 +110,41 @@ impl ModelKind {
     pub fn installed_bytes(self) -> u64 {
         self.owned_paths().iter().map(|p| size_of(p)).sum()
     }
+}
+
+/// Which model a profile runs: Glimmer has its own launcher and pack, everything else Basalt.
+pub fn kind_of(p: &ModelProfile) -> ModelKind {
+    if p.is_glimmer() {
+        ModelKind::Muse
+    } else {
+        ModelKind::Qwen4
+    }
+}
+
+/// The context tiers the TUI offers for a model. Both go to 256K on a 16 GB card; Muse
+/// Glimmer switches its KV to [redacted] above 128K to get there.
+pub fn ctx_choices(kind: ModelKind) -> &'static [(u64, &'static str, &'static str)] {
+    match kind {
+        ModelKind::Qwen4 => &server::CTX_CHOICES,
+        ModelKind::Muse => &muse::CTX_CHOICES,
+    }
+}
+
+/// Both models open at Qwen4's 128K tier; Glimmer tops out there, Qwen4 can go higher.
+pub fn default_ctx(_kind: ModelKind) -> u64 {
+    131_072
+}
+
+pub fn max_ctx(kind: ModelKind) -> u64 {
+    ctx_choices(kind)
+        .last()
+        .map(|c| c.0)
+        .unwrap_or_else(|| default_ctx(kind))
+}
+
+/// Keeps a saved or requested context inside what the model can serve on this card.
+pub fn clamp_ctx(kind: ModelKind, ctx: u64) -> u64 {
+    ctx.clamp(1024, max_ctx(kind))
 }
 
 /// Bytes on disk, following directories but never failing on one that's gone.
@@ -189,5 +227,25 @@ mod tests {
             vec![ModelKind::Qwen4, ModelKind::Muse]
         );
         assert!(parse_list(&["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn the_context_tiers_match_the_model() {
+        assert_eq!(max_ctx(ModelKind::Qwen4), 262_144);
+        assert_eq!(max_ctx(ModelKind::Muse), 262_144);
+        assert_eq!(clamp_ctx(ModelKind::Muse, 262_144), 262_144);
+        assert_eq!(clamp_ctx(ModelKind::Muse, 65_536), 65_536);
+        assert_eq!(clamp_ctx(ModelKind::Qwen4, 262_144), 262_144);
+        assert_eq!(ctx_choices(ModelKind::Muse).len(), 3);
+    }
+
+    #[test]
+    fn a_glimmer_profile_is_a_muse_profile() {
+        let mut p = ModelProfile::default();
+        assert_eq!(kind_of(&p), ModelKind::Qwen4);
+        p.engine = Engine::Exl3;
+        assert_eq!(kind_of(&p), ModelKind::Muse);
+        p.engine = Engine::Glimmer;
+        assert_eq!(kind_of(&p), ModelKind::Muse);
     }
 }
