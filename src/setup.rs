@@ -611,19 +611,29 @@ fn merge_opencode_at(
     if !models.is_object() {
         *models = serde_json::json!({});
     }
-    models.as_object_mut().unwrap().insert(
-        model_id.into(),
-        serde_json::json!({
-            "name": model_name,
-            "modelID": model_id,
-            "limit": { "context": ctx_size, "output": 32768 },
-            "capabilities": {
-                "input": ["text", "image", "video"],
-                "output": ["text"],
-                "tools": true
-            }
-        }),
-    );
+    let mut model = serde_json::json!({
+        "name": model_name,
+        "modelID": model_id,
+        "limit": { "context": ctx_size, "output": 32768 },
+        "capabilities": {
+            "input": ["text", "image", "video"],
+            "output": ["text"],
+            "tools": true
+        }
+    });
+    // Speculative decoding needs close-to-greedy target sampling: OpenCode's
+    // default temperature/top-k rejects most Muse drafts and cuts speed ~3x.
+    if provider == "glimmer" {
+        model["body"] = serde_json::json!({
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 1
+        });
+    }
+    models
+        .as_object_mut()
+        .unwrap()
+        .insert(model_id.into(), model);
 
     // Older qbot builds wrote the Glimmer entry under Basalt and pointed Basalt at port 8099.
     // Clean that up whenever either local provider is refreshed.
@@ -1083,6 +1093,14 @@ mod tests {
             "http://127.0.0.1:8099/v1"
         );
         assert!(root["providers"]["glimmer"]["models"]["glimmer"].is_object());
+        assert_eq!(
+            root["providers"]["glimmer"]["models"]["glimmer"]["body"]["top_k"],
+            1
+        );
+        assert_eq!(
+            root["providers"]["glimmer"]["models"]["glimmer"]["body"]["temperature"],
+            0.0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
