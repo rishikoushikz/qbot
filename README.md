@@ -3,11 +3,13 @@
 # qbot
 
 **A terminal-only control panel for a local AI studio on NVIDIA RTX 50-Series (Blackwell) GPUs.**  
-Powered by **[Basalt](https://github.com/jesdga95/basalt)**, **[Qwen4-35B-A3B Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt)**, and **[OpenCode v2](https://opencode.ai)** — installed with one command, controlled from your terminal.
+Two models to choose from: **[Qwen4-35B-A3B Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt)** on **[Basalt](https://github.com/jesdga95/basalt)**, or **[Muse Glimmer 1.5 30B Uncensored](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw)** on its own engine — both wired to **[OpenCode v2](https://opencode.ai)**, installed and removed from your terminal.
 
+[![CI](https://github.com/rishikoushikz/qbot/actions/workflows/ci.yml/badge.svg)](https://github.com/rishikoushikz/qbot/actions/workflows/ci.yml)
 ![RTX 50-Series](https://img.shields.io/badge/GPU-NVIDIA%20RTX%2050--Series%20(Blackwell)-76b900?style=flat-square)
 ![Engine](https://img.shields.io/badge/Engine-Basalt%20NVFP4-b4a1db?style=flat-square)
 ![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20Unbound-e58fbd?style=flat-square)
+![Model](https://img.shields.io/badge/Model-Muse%20Glimmer%201.5%2030B-b4a1db?style=flat-square)
 ![Linux](https://img.shields.io/badge/OS-CachyOS%20%2F%20Arch%20%2F%20Linux%20x64-63c895?style=flat-square)
 ![Interface](https://img.shields.io/badge/UI-Terminal%20TUI%20%2B%20CLI-63c895?style=flat-square)
 
@@ -31,6 +33,10 @@ Running local AI used to mean choosing between *smart* and *fast* — or crushin
 > **What does 300+ tok/s actually feel like?**  
 > Multi-file refactors, long reasoning chains, and full code explanations appear almost instantaneously — all 100% offline, private, and free on your own GPU.
 
+### Or: Muse Glimmer 1.5 30B Uncensored
+
+Meta's 30B open-weights model on the `glimmer-exl3-cpp` engine: 262K context, image input, tool use and a small drafter for speed, in about 23 GB. It needs the CUDA toolkit because the engine is compiled for your card at install time. qbot checks the toolkit, builds the engine, verifies every downloaded file and starts it on port 8099, with Basalt/Qwen4 and Glimmer able to live side by side and switch with `Tab`.
+
 ---
 
 ## Install
@@ -46,16 +52,25 @@ Or from a local checkout:
 ```bash
 cargo build --release
 install -m 755 target/release/qbot ~/.local/bin/qbot   # or anywhere on PATH
-qbot setup        # one-click installer: Basalt, cuBLAS 13, model, OpenCode
+qbot setup --yes              # installs Qwen4 on Basalt + OpenCode
+qbot setup --model muse --yes # installs Muse Glimmer 1.5 30B instead
+qbot setup --model all --yes  # both models
 ```
 
-The installer handles everything with live progress and logs:
+`qbot setup` handles everything with live progress and logs:
 
-- **Installs `uv` + latest Basalt** (Linux x64 Blackwell build) and syncs its Python environment.
-- **Fetches CUDA 13 cuBLAS** (`libcublas.so.13` / `libcublasLt.so.13`) directly from PyPI into `~/local-llm/basalt/lib/` — **no `sudo` and no 4 GB CUDA toolkit install needed**.
-- **Downloads `Qwen4-35B-A3B-Unbound-NVFP4.basalt`** (~32.0 GiB, resumable if interrupted).
-- **Installs OpenCode v2** and safely merges `basalt/qwen4-unbound` into `~/.config/opencode/opencode.json` (**preserving all your existing providers, MCP servers, and settings** — switch anytime with `/models`).
-- **Auto-tunes** context (`64K` on 12 GB RTX 5070, `128K` on 16 GB+ RTX 5070 Ti) and RAM n-gram table caching (`--ple-io ram` on 32 GB+ RAM, `--ple-io direct` on 16 GB RAM).
+- **Qwen4**: installs `uv` + latest Basalt (Linux x64 Blackwell build), fetches CUDA 13 cuBLAS directly from PyPI into `~/local-llm/basalt/lib/` (**no `sudo`, no CUDA toolkit**), downloads `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (~32 GiB, resumable), and auto-tunes context/RAM (`64K` on 12 GB, `128K` on 16 GB+, `--ple-io direct` and a 2 GiB resident-expert cap under 64 GB RAM).
+- **Muse Glimmer**: fetches the `glimmer-exl3-cpp` engine at a pinned commit, builds it for your card, downloads the model and its drafter from Hugging Face at pinned revisions (~23 GB, each file SHA-256 checked and resumable), and picks Fast or Low-memory automatically from the card's free VRAM. It needs the **CUDA toolkit (12.8 or 13) and a C++ compiler**; qbot checks first, never runs `sudo`, and names exactly what is missing (`qbot doctor`).
+- **OpenCode v2** is installed once and both models are merged into `~/.config/opencode/opencode.json` as providers `basalt` and `glimmer` (**existing providers, MCP servers and settings are preserved** — switch anytime with `/models`).
+
+Pinned facts (so an install is repeatable): engine `04113b9…`, model `929df75…`, drafter `8412b27…`. The engine is AGPL-3; the model is Apache 2.0 with Meta's usage policy.
+
+Useful installer flags:
+
+```bash
+qbot setup --model muse --dry-run     # check GPU/CUDA/disk and show the plan
+qbot setup --model muse --engine-only # build the engine before the ~15 GB download
+```
 
 State lives in `~/local-llm/` (same `panel-state.json` format as before).
 
@@ -72,7 +87,8 @@ Run `qbot` with no arguments for a full-screen terminal dashboard:
 | `o` | Open **OpenCode v2** in a project folder (recent-folder history + type-a-path) |
 | `Tab` | Switch the active **model/profile** (list from `~/local-llm/panel-state.json`) |
 | `l` | Tail the server log (`↑/↓` or `j/k`, `PgUp/PgDn`, `Home/End` to scroll) |
-| `u` | Run the one-click installer with live progress |
+| `u` | Install a model — pick Qwen4, Muse Glimmer or both |
+| `U` | **Uninstall** models, with sizes, optional shared caches and a confirmation |
 | `q` / `Esc` | Quit |
 
 The dashboard shows live status and a **VRAM gauge**, and handles:
@@ -91,9 +107,25 @@ qbot log [-f] [--lines 100]        # tail the server log
 qbot opencode [dir]                # launch OpenCode in a folder (auto-starts model)
 qbot profiles                      # list saved model profiles (* = active)
 qbot use <name|index> [--restart]  # switch the active model/profile
-qbot setup [--ctx 128k] [--yes]    # run the installer
-qbot doctor                        # check GPU / RAM / Basalt / model / OpenCode
+qbot setup [--ctx 128k] [--yes] [--model qwen4|muse|all]   # install
+qbot setup --model muse --dry-run  # check requirements, change nothing
+qbot setup --model muse --engine-only                      # build only the engine
+qbot uninstall qwen4|muse|all [--cache-all] [--dry-run] [--yes]
+qbot doctor                        # check GPU / RAM / CUDA / engines / models / OpenCode
 ```
+
+### Uninstall
+
+`qbot uninstall` (or `U` in the TUI) removes exactly what qbot installed:
+
+- the model weights, the drafter, the engine folder and any resumable `.part` downloads;
+- the model's profile from `panel-state.json` and its entry from `opencode.json`
+  (a `.bak` is kept; other providers and settings are untouched);
+- model caches (Hugging Face). Add `--cache-all` to also clear `~/.cache/uv` and `~/.cache/pip`.
+
+Chats, `server.log`, the qbot binary and everything outside `~/local-llm` are left alone. A folder
+not made by qbot (no `.qbot-setup.json`) is refused, and `--dry-run` prints every path and its size
+before anything is deleted.
 
 ---
 
@@ -103,9 +135,10 @@ qbot doctor                        # check GPU / RAM / Basalt / model / OpenCode
 | :--- | :--- |
 | **GPU** | NVIDIA **RTX 50-Series (Blackwell, `sm_120+`)** — RTX 5070 / 5070 Ti / 5080 / 5090 |
 | **Driver** | NVIDIA R580+ (CUDA 13+ compatible) |
+| **Muse Glimmer extra** | **CUDA toolkit 12.8 or 13** (`nvcc`) + a C++ compiler (`g++`); 16 GB VRAM |
 | **OS** | Linux x86-64 with glibc 2.38+ (CachyOS, Arch, Fedora, Ubuntu 24.04+) |
 | **RAM** | 32 GB recommended (16 GB works with automatic SSD n-gram streaming) |
-| **Storage** | ~40 GB free disk space |
+| **Storage** | ~40 GB for Qwen4, ~25 GB for Muse Glimmer |
 
 ---
 
@@ -119,5 +152,5 @@ install -m 755 target/release/qbot ~/.local/bin/qbot
 ---
 
 <div align="center">
-<sub>Built with Rust, ratatui, Basalt, and OpenCode v2.</sub>
+<sub>Built with Rust, ratatui, Basalt, Muse Glimmer's engine, and OpenCode v2.</sub>
 </div>

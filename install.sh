@@ -54,5 +54,5 @@ esac
 if [ "$RUN_SETUP" = "1" ]; then
   "$INSTALL_DIR/qbot" setup
 else
-  log "done. run: qbot setup   (or qbot for the TUI)"
+  log "done. run: qbot setup --model qwen4|muse (or qbot for the TUI)"
 fi

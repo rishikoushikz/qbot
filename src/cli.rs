@@ -9,7 +9,11 @@ use crate::setup;
 use crate::store::{self, Settings};
 
 #[derive(Parser)]
-#[command(name = "qbot", version, about = "Terminal control for the local Basalt model server")]
+#[command(
+    name = "qbot",
+    version,
+    about = "Terminal control for the local Basalt model server"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -50,9 +54,7 @@ enum Cmd {
         lines: usize,
     },
     /// Open OpenCode in a project folder (starts the model first if needed)
-    Opencode {
-        dir: Option<String>,
-    },
+    Opencode { dir: Option<String> },
     /// List saved model profiles
     Profiles,
     /// Switch the active model profile
@@ -62,11 +64,37 @@ enum Cmd {
         #[arg(short, long)]
         restart: bool,
     },
-    /// Run the one-click installer (Basalt, cuBLAS, model, OpenCode)
+    /// Run the one-click installer (Qwen4 on Basalt, Muse Glimmer, OpenCode)
     Setup {
         #[arg(long)]
         ctx: Option<String>,
+        /// qwen4, muse or all (default: qwen4)
+        #[arg(long, value_name = "MODEL")]
+        model: Vec<String>,
+        /// Say what would be installed, change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Build the Glimmer engine only (no model download)
+        #[arg(long)]
+        engine_only: bool,
         /// Don't ask, install everything including OpenCode
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Uninstall installed models (weights, engines, partial downloads, profiles and caches)
+    Uninstall {
+        /// qwen4, muse or all (default: ask, or all with --all)
+        models: Vec<String>,
+        /// Remove every model qbot installed
+        #[arg(long)]
+        all: bool,
+        /// Also clear the shared uv/pip caches
+        #[arg(long)]
+        cache_all: bool,
+        /// Show what would be removed, change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Don't ask for confirmation
         #[arg(long)]
         yes: bool,
     },
@@ -94,15 +122,28 @@ pub fn ctx_label(n: u64) -> &'static str {
 
 pub fn status_line(info: &server::Info, prof: &store::ModelProfile) -> String {
     if prof.is_remote {
-        return format!("● Ready · remote · {}", store::fmt_k(prof.default_ctx.max(4096)));
+        return format!(
+            "● Ready · remote · {}",
+            store::fmt_k(prof.default_ctx.max(4096))
+        );
     }
+    let engine = if prof.is_glimmer() {
+        "Glimmer"
+    } else {
+        "Basalt"
+    };
     let mut s = match info.status {
-        Status::Ready if info.mtp => "● Ready · Basalt · DFlash 2".to_string(),
-        other => format!("● {} · Basalt", other.label()),
+        Status::Ready if info.mtp && prof.is_glimmer() => format!("● Ready · {engine} · drafter"),
+        Status::Ready if info.mtp => format!("● Ready · {engine} · DFlash 2"),
+        other => format!("● {} · {engine}", other.label()),
     };
     s.push_str(&format!(" · {} ctx", store::fmt_k(info.n_ctx.max(1))));
     if let Some((used, total)) = info.vram {
-        s.push_str(&format!(" · VRAM {:.1}/{:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0));
+        s.push_str(&format!(
+            " · VRAM {:.1}/{:.1} GB",
+            used as f64 / 1024.0,
+            total as f64 / 1024.0
+        ));
     }
     s
 }
@@ -137,8 +178,18 @@ pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
     } else {
         format!("http://127.0.0.1:{}/v1", prof.port)
     };
-    let api_key = if prof.api_key.trim().is_empty() { "local" } else { prof.api_key.trim() };
-    setup::merge_opencode_config(&base_url, api_key, prof.api_model_id(), &prof.name, s.ctx.max(4096));
+    let api_key = if prof.api_key.trim().is_empty() {
+        "local"
+    } else {
+        prof.api_key.trim()
+    };
+    setup::merge_opencode_config(
+        &base_url,
+        api_key,
+        prof.api_model_id(),
+        &prof.name,
+        s.ctx.max(4096),
+    );
 
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let bin = if home.join(".local/bin/opencode").is_file() {
@@ -148,7 +199,9 @@ pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
     } else {
         PathBuf::from("opencode")
     };
-    let dir = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| dir.to_string());
+    let dir = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| dir.to_string());
     let st = std::process::Command::new(bin)
         .current_dir(&dir)
         .env("OPENAI_API_KEY", api_key)
@@ -175,14 +228,31 @@ pub fn run(args: Vec<String>) -> i32 {
         Cmd::Opencode { dir } => cmd_opencode(dir),
         Cmd::Profiles => cmd_profiles(),
         Cmd::Use { name, restart } => cmd_use(&name, restart),
-        Cmd::Setup { ctx, yes } => cmd_setup(ctx, yes),
+        Cmd::Setup {
+            ctx,
+            model,
+            dry_run,
+            engine_only,
+            yes,
+        } => cmd_setup(ctx, model, dry_run, engine_only, yes),
+        Cmd::Uninstall {
+            models,
+            all,
+            cache_all,
+            dry_run,
+            yes,
+        } => cmd_uninstall(models, all, cache_all, dry_run, yes),
         Cmd::Doctor => cmd_doctor(),
     }
 }
 
 fn cmd_start(ctx: Option<String>, wait: bool) -> i32 {
     let s = Settings::load();
-    let prof = s.profile().clone();
+    if !s.has_models() {
+        eprintln!("No model installed. Run `qbot setup --model qwen4` or `--model muse` first.");
+        return 1;
+    }
+    let prof = s.profile();
     if prof.is_remote {
         println!("Active profile is remote — nothing to start.");
         return 0;
@@ -230,7 +300,11 @@ fn cmd_stop() -> i32 {
 
 fn cmd_status(watch: bool) -> i32 {
     let s = Settings::load();
-    let prof = s.profile().clone();
+    if !s.has_models() {
+        println!("● no model installed · run `qbot setup --model qwen4|muse`");
+        return 1;
+    }
+    let prof = s.profile();
     let server = Server::new(prof.clone(), s.ctx);
     let tty = std::io::stdout().is_terminal();
     loop {
@@ -263,7 +337,9 @@ fn cmd_ctx(size: &str, restart: bool) -> i32 {
         let server = Server::new(prof.clone(), n);
         server.stop();
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(15) && server::find_pid(prof.port, &prof.model).is_some() {
+        while t0.elapsed() < Duration::from_secs(15)
+            && server::find_pid(prof.port, &prof.model).is_some()
+        {
             std::thread::sleep(Duration::from_millis(300));
         }
         if let Err(e) = server.start(n) {
@@ -288,7 +364,9 @@ fn cmd_log(follow: bool, lines: usize) -> i32 {
     let mut pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let Ok(mut f) = std::fs::File::open(&path) else { continue };
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            continue;
+        };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len < pos {
             pos = 0;
@@ -310,7 +388,11 @@ fn cmd_log(follow: bool, lines: usize) -> i32 {
 }
 
 fn cmd_opencode(dir: Option<String>) -> i32 {
-    let dir = dir.unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()));
+    let dir = dir.unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".into())
+    });
     let s = Settings::load();
     let prof = s.profile().clone();
     if !prof.is_remote {
@@ -348,7 +430,11 @@ fn cmd_profiles() -> i32 {
     }
     for (i, p) in s.profiles.iter().enumerate() {
         let mark = if i == s.active_profile { "*" } else { " " };
-        let end = if p.is_remote { "remote".to_string() } else { format!(":{}", p.port) };
+        let end = if p.is_remote {
+            "remote".to_string()
+        } else {
+            format!(":{}", p.port)
+        };
         println!("{mark} [{i}] {}  ({end})", p.name);
     }
     0
@@ -376,7 +462,9 @@ fn cmd_use(name: &str, restart: bool) -> i32 {
         let server = Server::new(prof.clone(), s.ctx);
         server.stop();
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(15) && server::find_pid(prof.port, &prof.model).is_some() {
+        while t0.elapsed() < Duration::from_secs(15)
+            && server::find_pid(prof.port, &prof.model).is_some()
+        {
             std::thread::sleep(Duration::from_millis(300));
         }
         if let Err(e) = server.start(s.ctx) {
@@ -403,16 +491,63 @@ impl setup::Progress for PrintProgress {
     }
 }
 
-fn cmd_setup(ctx: Option<String>, yes: bool) -> i32 {
-    let ctx_size = ctx.as_deref().and_then(parse_ctx).unwrap_or_else(|| match server::detect_gpu_full().map(|g| g.1) {
-        Some(vram) if vram >= 15_000 => 131072,
-        Some(vram) if vram >= 11_000 => 65536,
-        _ => 32768,
+fn cmd_setup(
+    ctx: Option<String>,
+    model: Vec<String>,
+    dry_run: bool,
+    engine_only: bool,
+    yes: bool,
+) -> i32 {
+    let ctx_size = ctx.as_deref().and_then(parse_ctx).unwrap_or_else(|| {
+        match server::detect_gpu_full().map(|g| g.1) {
+            Some(vram) if vram >= 15_000 => 131072,
+            Some(vram) if vram >= 11_000 => 65536,
+            _ => 32768,
+        }
     });
+    let kinds = if engine_only {
+        vec![crate::models::ModelKind::Muse]
+    } else if model.is_empty() {
+        vec![crate::models::ModelKind::Qwen4]
+    } else {
+        match crate::models::parse_list(&model) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        }
+    };
+    if engine_only {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        return match crate::muse::install_engine_only(&cancel, &mut PrintProgress) {
+            Ok(()) => {
+                println!(
+                    "\nMuse Glimmer's engine is built. Run `qbot setup --model muse` to fetch the model."
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+    }
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    match setup::run_setup(&cancel, yes, ctx_size, setup::total_ram_gb(), &mut PrintProgress) {
+    let opts = setup::SetupOptions {
+        models: kinds,
+        ctx_size,
+        ram_gb: setup::total_ram_gb(),
+        install_opencode: yes,
+        dry_run,
+    };
+    match setup::run_setup(&cancel, &opts, &mut PrintProgress) {
         Ok(_) => {
-            println!("\nSetup complete.");
+            if dry_run {
+                println!("\nDry run complete; nothing was changed.");
+            } else {
+                println!("\nSetup complete.");
+            }
             0
         }
         Err(e) => {
@@ -422,32 +557,269 @@ fn cmd_setup(ctx: Option<String>, yes: bool) -> i32 {
     }
 }
 
+fn ask(prompt: &str) -> Option<String> {
+    use std::io::Write;
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    Some(line.trim().to_string())
+}
+
+fn cmd_uninstall(models: Vec<String>, all: bool, cache_all: bool, dry_run: bool, yes: bool) -> i32 {
+    use crate::models::ModelKind;
+    let installed = crate::models::installed_all();
+    let mut kinds = if all {
+        installed.clone()
+    } else if models.is_empty() {
+        if installed.is_empty() {
+            println!("Nothing is installed.");
+            return 0;
+        }
+        if !std::io::stdin().is_terminal() {
+            eprintln!("error: choose what to remove: qbot uninstall qwen4|muse|all");
+            return 2;
+        }
+        println!("Installed:");
+        for (i, k) in installed.iter().enumerate() {
+            println!(
+                " {}) {} · {}",
+                i + 1,
+                k.label(),
+                crate::models::human_bytes(k.installed_bytes())
+            );
+        }
+        let answer = ask("Remove which? (numbers, commas, or all): ").unwrap_or_default();
+        if answer.eq_ignore_ascii_case("all") {
+            installed.clone()
+        } else {
+            match crate::models::parse_list(std::slice::from_ref(&answer)) {
+                Ok(k) => k,
+                Err(_) => {
+                    let mut picked = Vec::new();
+                    for part in answer.split(',') {
+                        if let Ok(i) = part.trim().parse::<usize>()
+                            && let Some(k) = installed.get(i.saturating_sub(1))
+                        {
+                            picked.push(*k);
+                        }
+                    }
+                    picked
+                }
+            }
+        }
+    } else {
+        match crate::models::parse_list(&models) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        }
+    };
+    kinds.retain(|k| k.has_files());
+    if kinds.is_empty() {
+        println!("Nothing to remove.");
+        return 0;
+    }
+
+    let manifest = crate::uninstall::manifest(&kinds, cache_all);
+    let total: u64 = manifest.iter().map(|(_, _, b)| b).sum();
+    println!("Will remove:");
+    for (kind, path, bytes) in &manifest {
+        println!(
+            "  {:<20} {:>10}  {}",
+            kind,
+            crate::models::human_bytes(*bytes),
+            path.display()
+        );
+    }
+    println!("Total: {}", crate::models::human_bytes(total));
+    if cache_all {
+        println!("Shared caches (~/.cache/uv, ~/.cache/pip) are included.");
+    }
+    if dry_run {
+        println!("\nDry run: nothing was deleted.");
+        return 0;
+    }
+    if !yes && std::io::stdin().is_terminal() {
+        let answer = ask("Delete all of this? Type 'yes' to continue: ").unwrap_or_default();
+        if answer != "yes" {
+            println!("Nothing was deleted.");
+            return 0;
+        }
+    } else if !yes {
+        eprintln!("error: --yes is needed when not run from a terminal");
+        return 2;
+    }
+    let mut p = PrintProgress;
+    match crate::uninstall::run(&kinds, cache_all, &mut p) {
+        Ok(()) => {
+            println!("\nUninstalled.");
+            let kinds_now: Vec<ModelKind> = ModelKind::ALL
+                .into_iter()
+                .filter(|k| k.installed())
+                .collect();
+            if kinds_now.is_empty() {
+                println!(
+                    "No models are installed. Run `qbot setup --model muse` or `--model qwen4` when you want one."
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn ple_io_mode() -> String {
+    let Ok(script) = std::fs::read_to_string(store::root().join("start-server.sh")) else {
+        return "unknown".into();
+    };
+    let flat = script.split_whitespace().collect::<Vec<_>>().join(" ");
+    let word = |i: usize| {
+        flat[i..]
+            .split(|c: char| c == '"' || c == '}' || c.is_whitespace())
+            .find(|w| !w.is_empty())
+            .unwrap_or("direct")
+            .to_string()
+    };
+    if let Some(i) = flat.find("PLE_IO:-") {
+        return word(i + 8);
+    }
+    if let Some(i) = flat.find("--ple-io ") {
+        return word(i + 9);
+    }
+    "unknown".into()
+}
+
+/// The launcher's cap on page-locked experts in RAM, or `auto` when Basalt picks the size.
+fn resident_cap() -> String {
+    std::fs::read_to_string(store::root().join("start-server.sh"))
+        .ok()
+        .and_then(|s| {
+            let i = s.find("RESIDENT_BUDGET_GIB:-")?;
+            s[i..]
+                .strip_prefix("RESIDENT_BUDGET_GIB:-")?
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!("{d} GiB"))
+        })
+        .unwrap_or_else(|| "auto".into())
+}
+
 fn cmd_doctor() -> i32 {
     let mut ok = true;
     let mut row = |name: &str, good: bool, detail: String| {
         if !good {
             ok = false;
         }
-        println!("{:<14} {}  {detail}", name, if good { "ok " } else { "MISSING" });
+        println!(
+            "{:<14} {}  {detail}",
+            name,
+            if good { "ok " } else { "MISSING" }
+        );
+    };
+    let info = |name: &str, good: bool, detail: String| {
+        println!("{:<14} {}  {detail}", name, if good { "ok " } else { "--" });
     };
     match server::detect_gpu_full() {
         Some((name, mib, cap)) => {
             let bw = setup::is_blackwell(&cap, &name);
-            row("GPU", bw, format!("{name} · {:.1} GB · sm_{}", mib as f64 / 1024.0, cap.replace('.', "")));
+            row(
+                "GPU",
+                bw,
+                format!(
+                    "{name} · {:.1} GB · sm_{}",
+                    mib as f64 / 1024.0,
+                    cap.replace('.', "")
+                ),
+            );
         }
         None => row("GPU", false, "no NVIDIA GPU detected".into()),
     }
-    row("RAM", setup::total_ram_gb() >= 16, format!("{} GB", setup::total_ram_gb()));
-    row("cuBLAS 13", setup::has_cublas13(), "~/local-llm/basalt/lib".into());
-    row("Basalt", server::has_basalt(), "~/local-llm/basalt/bin/basalt".into());
-    row("Model", setup::has_basalt_model(), "Qwen4-35B-A3B-Unbound-NVFP4".into());
-    row("OpenCode", setup::has_opencode(), "coding agent".into());
-    if ok {
+    row(
+        "RAM",
+        setup::total_ram_gb() >= 16,
+        format!("{} GB", setup::total_ram_gb()),
+    );
+    let ple = ple_io_mode();
+    row(
+        "n-gram I/O",
+        ple != "ram" || setup::total_ram_gb() >= 64,
+        format!(
+            "{ple} · resident experts {} · {} GB RAM",
+            resident_cap(),
+            setup::total_ram_gb()
+        ),
+    );
+    row(
+        "OpenCode",
+        setup::has_opencode(),
+        "coding agent (optional for the CLI)".into(),
+    );
+
+    let qwen = setup::has_cublas13() && server::has_basalt() && setup::has_basalt_model();
+    info(
+        "Qwen4",
+        qwen,
+        if qwen {
+            "Basalt, cuBLAS 13 and the model are ready".into()
+        } else {
+            "not installed: qbot setup --model qwen4".into()
+        },
+    );
+    info(
+        "  Basalt",
+        server::has_basalt(),
+        "~/local-llm/basalt/bin/basalt".into(),
+    );
+    info(
+        "  cuBLAS 13",
+        setup::has_cublas13(),
+        "~/local-llm/basalt/lib".into(),
+    );
+    info(
+        "  model",
+        setup::has_basalt_model(),
+        "Qwen4-35B-A3B-Unbound-NVFP4".into(),
+    );
+
+    let muse = crate::muse::is_installed();
+    info(
+        "Muse Glimmer",
+        muse,
+        if muse {
+            format!("~/local-llm/{}", crate::muse::FOLDER)
+        } else {
+            "not installed: qbot setup --model muse".into()
+        },
+    );
+    for check in crate::muse::checks() {
+        if check.name == "GPU" || check.name == "Muse engine" {
+            continue;
+        }
+        let label = format!("  {}", check.name);
+        info(&label, check.ok, check.detail);
+    }
+
+    if ok && (qwen || muse) {
         println!("\nAll good.");
         0
-    } else {
-        println!("\nRun `qbot setup` to install what's missing.");
+    } else if !qwen && !muse {
+        println!("\nNo model is installed. Run `qbot setup --model qwen4` or `--model muse`.");
         1
+    } else if !ok {
+        println!("\nFix the rows marked MISSING above.");
+        1
+    } else {
+        println!("\nAll good.");
+        0
     }
 }
 

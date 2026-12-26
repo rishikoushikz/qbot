@@ -9,6 +9,17 @@ pub fn models_dir() -> PathBuf {
     root().join("models").join("gguf")
 }
 
+/// Which engine runs a local model. Older settings files have no `engine` field: they were
+/// written when qbot only knew Basalt, so `Basalt` is the default.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Basalt,
+    Glimmer,
+    Llama,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ModelProfile {
@@ -16,6 +27,8 @@ pub struct ModelProfile {
     pub is_remote: bool,
     /// Local: filename or path to GGUF. Remote: model ID sent in the API request.
     pub model: String,
+    /// Local: the engine that serves the model (Basalt, Muse Glimmer's engine, or llama.cpp).
+    pub engine: Engine,
     /// Local only: optional mmproj filename/path.
     pub mmproj: String,
     /// Local only: use `~/local-llm/start-server.sh` instead of launching `llama-server` directly.
@@ -38,6 +51,7 @@ impl Default for ModelProfile {
             name: crate::server::MODEL_NAME.into(),
             is_remote: false,
             model: crate::server::MODEL_FILE.into(),
+            engine: Engine::Basalt,
             mmproj: String::new(),
             use_script: true,
             port: crate::server::PORT,
@@ -50,9 +64,41 @@ impl Default for ModelProfile {
 }
 
 impl ModelProfile {
+    /// The engine that really runs this profile, tolerating settings written before `engine`
+    /// existed (a local script meant Basalt; no script meant llama.cpp).
+    pub fn engine(&self) -> Engine {
+        if self.is_remote {
+            return Engine::Llama;
+        }
+        match self.engine {
+            Engine::Glimmer => Engine::Glimmer,
+            _ if self.use_script => Engine::Basalt,
+            _ => Engine::Llama,
+        }
+    }
+
+    pub fn is_glimmer(&self) -> bool {
+        self.engine() == Engine::Glimmer
+    }
+
+    /// The launcher, relative to `~/local-llm`.
+    pub fn script_rel(&self) -> &'static str {
+        match self.engine() {
+            Engine::Glimmer => "glimmer-exl3-cpp/start-glimmer.sh",
+            Engine::Basalt => "start-server.sh",
+            Engine::Llama => "",
+        }
+    }
+
     pub fn api_model_id(&self) -> &str {
         if self.is_remote {
-            if self.model.is_empty() { "default" } else { &self.model }
+            if self.model.is_empty() {
+                "default"
+            } else {
+                &self.model
+            }
+        } else if self.is_glimmer() {
+            crate::muse::ID
         } else if self.use_script {
             "qwen4-unbound"
         } else if self.model.is_empty() {
@@ -108,9 +154,7 @@ impl Settings {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        if s.profiles.is_empty() {
-            s.profiles.push(ModelProfile::default());
-        }
+        // (kept empty on purpose: uninstalling every model must stay uninstalled)
         if s.active_profile >= s.profiles.len() {
             s.active_profile = 0;
         }
@@ -125,8 +169,17 @@ impl Settings {
             }
         }
     }
-    pub fn profile(&self) -> &ModelProfile {
-        &self.profiles[self.active_profile.min(self.profiles.len() - 1)]
+    /// The active profile, or a sensible default when no model is installed.
+    pub fn profile(&self) -> ModelProfile {
+        self.profiles
+            .get(self.active_profile)
+            .or_else(|| self.profiles.first())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn has_models(&self) -> bool {
+        !self.profiles.is_empty()
     }
 }
 
@@ -137,5 +190,33 @@ pub fn fmt_k(n: u64) -> String {
         format!("{:.1}K", n as f64 / 1024.0)
     } else {
         n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_get_the_basalt_engine() {
+        let p: ModelProfile = serde_json::from_str(
+            r#"{"name":"Qwen4 35B Unbound","is_remote":false,"model":"Qwen4.basalt","mmproj":"","use_script":true,"port":1200,"base_url":"","api_key":"","default_ctx":131072,"extra_args":""}"#,
+        )
+        .unwrap();
+        assert_eq!(p.engine, Engine::Basalt);
+        assert_eq!(p.engine(), Engine::Basalt);
+        assert_eq!(p.api_model_id(), "qwen4-unbound");
+    }
+
+    #[test]
+    fn an_empty_profile_list_stays_empty() {
+        let s = Settings {
+            profiles: vec![],
+            active_profile: 3,
+            ..Default::default()
+        };
+        assert!(!s.has_models());
+        // The default is only a fallback for callers, never written back.
+        assert_eq!(s.profile().name, crate::server::MODEL_NAME);
     }
 }

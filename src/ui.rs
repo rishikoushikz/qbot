@@ -8,9 +8,9 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph},
 };
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::server::{self, Server, Status};
@@ -56,11 +56,27 @@ struct ModelPicker {
     sel: usize,
 }
 
+struct InstallPicker {
+    items: Vec<crate::models::ModelKind>,
+    sel: usize,
+    ticked: Vec<bool>,
+}
+
+struct UninstallPicker {
+    items: Vec<(crate::models::ModelKind, u64)>,
+    sel: usize,
+    ticked: Vec<bool>,
+    cache_all: bool,
+    confirm: bool,
+}
+
 enum Dialog {
     None,
     ConfirmRestart(u64),
     Picker(Picker),
     Model(ModelPicker),
+    Install(InstallPicker),
+    Uninstall(UninstallPicker),
     Log,
 }
 
@@ -82,7 +98,11 @@ impl App {
     fn new() -> Self {
         let s = Settings::load();
         let prof = s.profile().clone();
-        let ctx_sel = if server::CTX_CHOICES.iter().any(|c| c.0 == s.ctx) { s.ctx } else { 131072 };
+        let ctx_sel = if server::CTX_CHOICES.iter().any(|c| c.0 == s.ctx) {
+            s.ctx
+        } else {
+            131072
+        };
         let server = Server::new(prof, ctx_sel);
         Self {
             settings: s,
@@ -108,7 +128,11 @@ impl App {
     }
 
     fn start_model(&mut self) {
-        let prof = self.settings.profile().clone();
+        if !self.settings.has_models() {
+            self.msg = "No model installed — press u to install one.".into();
+            return;
+        }
+        let prof = self.settings.profile();
         if prof.is_remote {
             self.msg = "Remote profile — nothing to start".into();
             return;
@@ -198,17 +222,30 @@ impl App {
             }
         }
         items.push("Type a path…".into());
-        self.dialog = Dialog::Picker(Picker { items, sel: 0, input: String::new(), editing: false });
+        self.dialog = Dialog::Picker(Picker {
+            items,
+            sel: 0,
+            input: String::new(),
+            editing: false,
+        });
     }
 
     fn open_model_picker(&mut self) {
+        if !self.settings.has_models() {
+            self.msg = "No model installed — press u to install one.".into();
+            return;
+        }
         let items: Vec<String> = self
             .settings
             .profiles
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let end = if p.is_remote { format!("{} · remote", p.name) } else { format!("{} · :{}", p.name, p.port) };
+                let end = if p.is_remote {
+                    format!("{} · remote", p.name)
+                } else {
+                    format!("{} · :{}", p.name, p.port)
+                };
                 if i == self.settings.active_profile {
                     format!("* {end}")
                 } else {
@@ -216,7 +253,10 @@ impl App {
                 }
             })
             .collect();
-        let sel = self.settings.active_profile.min(items.len().saturating_sub(1));
+        let sel = self
+            .settings
+            .active_profile
+            .min(items.len().saturating_sub(1));
         self.dialog = Dialog::Model(ModelPicker { items, sel });
     }
 
@@ -260,7 +300,10 @@ impl App {
         {
             if server::pids_matching("opencode").is_empty() {
                 self.stop_model();
-                self.msg = format!("Model unloaded after {} min idle", self.settings.idle_unload_mins);
+                self.msg = format!(
+                    "Model unloaded after {} min idle",
+                    self.settings.idle_unload_mins
+                );
             } else {
                 self.touch();
             }
@@ -280,7 +323,9 @@ impl App {
                     };
                     self.touch();
                 }
-                Status::Stopped | Status::Crashed if self.settings.auto_start && !prof.is_remote => {
+                Status::Stopped | Status::Crashed
+                    if self.settings.auto_start && !prof.is_remote =>
+                {
                     self.start_model();
                 }
                 _ => {
@@ -305,6 +350,9 @@ impl App {
                     }
                     SetupEv::Done(r) => {
                         self.msg = r.unwrap_or_else(|e| format!("setup error: {e}"));
+                        // A finished install/uninstall changed the profiles on disk.
+                        self.settings = Settings::load();
+                        self.server.set_profile(self.settings.profile());
                         done = true;
                     }
                 }
@@ -315,8 +363,24 @@ impl App {
         }
     }
 
-    fn start_setup(&mut self) {
+    fn open_install(&mut self) {
         if self.setup_task.is_some() {
+            return;
+        }
+        let items = crate::models::ModelKind::ALL.to_vec();
+        let mut ticked: Vec<bool> = items.iter().map(|k| k.installed()).collect();
+        if !ticked.iter().any(|t| *t) {
+            ticked[0] = true;
+        }
+        self.dialog = Dialog::Install(InstallPicker {
+            items,
+            sel: 0,
+            ticked,
+        });
+    }
+
+    fn start_setup(&mut self, kinds: Vec<crate::models::ModelKind>) {
+        if self.setup_task.is_some() || kinds.is_empty() {
             return;
         }
         let (tx, rx) = channel();
@@ -325,10 +389,63 @@ impl App {
         let ctx_sel = self.ctx_sel;
         std::thread::spawn(move || {
             let mut p = ChannTx(tx);
-            let r = setup::run_setup(&c2, true, ctx_sel, setup::total_ram_gb(), &mut p);
-            let _ = p.0.send(SetupEv::Done(r.map(|_| "Setup complete.".to_string()).map_err(|e| e)));
+            let opts = setup::SetupOptions {
+                models: kinds,
+                ctx_size: ctx_sel,
+                ram_gb: setup::total_ram_gb(),
+                install_opencode: true,
+                dry_run: false,
+            };
+            let r = setup::run_setup(&c2, &opts, &mut p).map(|_| "Setup complete.".to_string());
+            let _ = p.0.send(SetupEv::Done(r));
         });
-        self.setup_task = Some(SetupTask { rx, step: "Starting setup…".into(), progress: 0.0, logs: vec![] });
+        self.setup_task = Some(SetupTask {
+            rx,
+            step: "Starting setup…".into(),
+            progress: 0.0,
+            logs: vec![],
+        });
+    }
+
+    fn open_uninstall(&mut self) {
+        if self.setup_task.is_some() {
+            return;
+        }
+        let items: Vec<_> = crate::models::installed_all()
+            .into_iter()
+            .map(|k| (k, k.installed_bytes()))
+            .collect();
+        if items.is_empty() {
+            self.msg = "Nothing is installed.".into();
+            return;
+        }
+        let ticked = vec![true; items.len()];
+        self.dialog = Dialog::Uninstall(UninstallPicker {
+            items,
+            sel: 0,
+            ticked,
+            cache_all: true,
+            confirm: false,
+        });
+    }
+
+    fn start_uninstall(&mut self, kinds: Vec<crate::models::ModelKind>, cache_all: bool) {
+        if self.setup_task.is_some() || kinds.is_empty() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut p = ChannTx(tx);
+            let r = crate::uninstall::run(&kinds, cache_all, &mut p)
+                .map(|_| "Uninstalled. Press u to install a model again.".to_string());
+            let _ = p.0.send(SetupEv::Done(r));
+        });
+        self.setup_task = Some(SetupTask {
+            rx,
+            step: "Uninstalling…".into(),
+            progress: 0.0,
+            logs: vec![],
+        });
     }
 }
 
@@ -347,7 +464,8 @@ fn handle_key(app: &mut App, code: KeyCode) {
                 app.log_scroll = 0;
                 app.dialog = Dialog::Log;
             }
-            KeyCode::Char('u') => app.start_setup(),
+            KeyCode::Char('u') => app.open_install(),
+            KeyCode::Char('U') => app.open_uninstall(),
             _ => {}
         },
         Dialog::ConfirmRestart(n) => match code {
@@ -389,7 +507,12 @@ fn handle_key(app: &mut App, code: KeyCode) {
                     app.dialog = Dialog::None;
                     match sel {
                         Some(s) if s == "Type a path…" => {
-                            app.dialog = Dialog::Picker(Picker { items: vec![], sel: 0, input: String::new(), editing: true });
+                            app.dialog = Dialog::Picker(Picker {
+                                items: vec![],
+                                sel: 0,
+                                input: String::new(),
+                                editing: true,
+                            });
                         }
                         Some(s) => app.launch(s),
                         None => {}
@@ -410,9 +533,67 @@ fn handle_key(app: &mut App, code: KeyCode) {
             KeyCode::Esc | KeyCode::Tab => app.dialog = Dialog::None,
             _ => {}
         },
+        Dialog::Install(p) => match code {
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => p.sel = (p.sel + 1).min(p.items.len().saturating_sub(1)),
+            KeyCode::Char(' ') => {
+                if let Some(t) = p.ticked.get_mut(p.sel) {
+                    *t = !*t;
+                }
+            }
+            KeyCode::Enter => {
+                let kinds: Vec<_> = p
+                    .items
+                    .iter()
+                    .zip(&p.ticked)
+                    .filter(|(_, t)| **t)
+                    .map(|(k, _)| *k)
+                    .collect();
+                app.dialog = Dialog::None;
+                app.start_setup(kinds);
+            }
+            KeyCode::Esc => app.dialog = Dialog::None,
+            _ => {}
+        },
+        Dialog::Uninstall(p) => {
+            if p.confirm {
+                match code {
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        let kinds: Vec<_> = p
+                            .items
+                            .iter()
+                            .zip(&p.ticked)
+                            .filter(|(_, t)| **t)
+                            .map(|((k, _), _)| *k)
+                            .collect();
+                        let cache = p.cache_all;
+                        app.dialog = Dialog::None;
+                        app.start_uninstall(kinds, cache);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') => p.confirm = false,
+                    _ => {}
+                }
+                return;
+            }
+            match code {
+                KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down => p.sel = (p.sel + 1).min(p.items.len().saturating_sub(1)),
+                KeyCode::Char(' ') => {
+                    if let Some(t) = p.ticked.get_mut(p.sel) {
+                        *t = !*t;
+                    }
+                }
+                KeyCode::Char('c') => p.cache_all = !p.cache_all,
+                KeyCode::Enter => p.confirm = true,
+                KeyCode::Esc => app.dialog = Dialog::None,
+                _ => {}
+            }
+        }
         Dialog::Log => match code {
             KeyCode::Esc | KeyCode::Char('l') | KeyCode::Char('q') => app.dialog = Dialog::None,
-            KeyCode::Up | KeyCode::Char('k') => app.log_scroll = (app.log_scroll + 1).min(app.log_max),
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.log_scroll = (app.log_scroll + 1).min(app.log_max)
+            }
             KeyCode::Down | KeyCode::Char('j') => app.log_scroll = app.log_scroll.saturating_sub(1),
             KeyCode::PageUp => app.log_scroll = (app.log_scroll + 10).min(app.log_max),
             KeyCode::PageDown => app.log_scroll = app.log_scroll.saturating_sub(10),
@@ -436,16 +617,39 @@ fn render(f: &mut Frame, app: &mut App) {
 
     let outer = Block::default().borders(Borders::ALL).title(" LLM Panel ");
     f.render_widget(outer, area);
-    let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(2));
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
         .split(inner);
 
     // status line
-    let (status, status_style) = if prof.is_remote {
-        (format!("● remote · {}", store::fmt_k(prof.default_ctx.max(4096))), Style::default().fg(Color::Green))
+    let (status, status_style) = if !app.settings.has_models() {
+        (
+            "● no model installed · press u".to_string(),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if prof.is_remote {
+        (
+            format!("● remote · {}", store::fmt_k(prof.default_ctx.max(4096))),
+            Style::default().fg(Color::Green),
+        )
     } else {
+        let engine = if prof.is_glimmer() {
+            "Glimmer"
+        } else {
+            "Basalt"
+        };
         let (dot, style) = match info.status {
             Status::Ready => ("●", Color::Green),
             Status::Loading | Status::Stopping => ("◐", Color::Yellow),
@@ -453,14 +657,26 @@ fn render(f: &mut Frame, app: &mut App) {
             Status::Stopped => ("○", Color::DarkGray),
         };
         (
-            format!("{dot} {} · Basalt · {} ctx", info.status.label(), store::fmt_k(info.n_ctx.max(1))),
+            format!(
+                "{dot} {} · {engine} · {} ctx",
+                info.status.label(),
+                store::fmt_k(info.n_ctx.max(1))
+            ),
             Style::default().fg(style),
         )
     };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(status, status_style),
-            Span::raw(format!("  ·  {}  ·  idle unload {}m", prof.name, app.settings.idle_unload_mins)),
+            Span::raw(format!(
+                "  ·  {}  ·  idle unload {}m",
+                if app.settings.has_models() {
+                    prof.name.as_str()
+                } else {
+                    "no model"
+                },
+                app.settings.idle_unload_mins
+            )),
         ])),
         rows[0],
     );
@@ -470,15 +686,21 @@ fn render(f: &mut Frame, app: &mut App) {
         Some((used, total)) => {
             let frac = (used as f32 / total.max(1) as f32).clamp(0.0, 1.0);
             Gauge::default()
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(format!(" VRAM {:.1}/{:.1} GB (whole GPU) ", used as f64 / 1024.0, total as f64 / 1024.0)),
-                )
-                .gauge_style(Style::default().fg(if frac > 0.96 { Color::Red } else { Color::Cyan }))
+                .block(Block::default().borders(Borders::ALL).title(format!(
+                    " VRAM {:.1}/{:.1} GB (whole GPU) ",
+                    used as f64 / 1024.0,
+                    total as f64 / 1024.0
+                )))
+                .gauge_style(Style::default().fg(if frac > 0.96 {
+                    Color::Red
+                } else {
+                    Color::Cyan
+                }))
                 .ratio(frac as f64)
         }
-        None => Gauge::default().block(Block::default().borders(Borders::ALL).title(" VRAM n/a ")).ratio(0.0),
+        None => Gauge::default()
+            .block(Block::default().borders(Borders::ALL).title(" VRAM n/a "))
+            .ratio(0.0),
     };
     f.render_widget(gauge, rows[1]);
 
@@ -486,10 +708,18 @@ fn render(f: &mut Frame, app: &mut App) {
     let seg = |key: u8, n: u64, label: &str| {
         Span::styled(
             format!(" [{key}] {label} "),
-            if app.ctx_sel == n { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default() },
+            if app.ctx_sel == n {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default()
+            },
         )
     };
-    let msg = if app.msg.is_empty() { " ".to_string() } else { app.msg.clone() };
+    let msg = if app.msg.is_empty() {
+        " ".to_string()
+    } else {
+        app.msg.clone()
+    };
     f.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
@@ -499,7 +729,7 @@ fn render(f: &mut Frame, app: &mut App) {
                 seg(2, 196608, "192K"),
                 Span::raw(" "),
                 seg(3, 262144, "256K"),
-                Span::raw("  s start · x stop · o OpenCode · Tab model · l log · u setup · q quit"),
+                Span::raw("  s start · x stop · o OpenCode · Tab model · l log · u install · U uninstall · q quit"),
             ]),
             Line::from(Span::styled(msg, Style::default().fg(Color::Yellow))),
         ]),
@@ -510,31 +740,53 @@ fn render(f: &mut Frame, app: &mut App) {
         Dialog::ConfirmRestart(n) => {
             let r = center(area, 44, 6);
             f.render_widget(Clear, r);
-            f.render_widget(Block::default().borders(Borders::ALL).title(" Restart? "), r);
+            f.render_widget(
+                Block::default().borders(Borders::ALL).title(" Restart? "),
+                r,
+            );
             f.render_widget(
                 Paragraph::new(vec![
                     Line::from(format!("Apply {} context now?", crate::cli::ctx_label(*n))),
                     Line::from("y: restart · n: cancel"),
                 ]),
-                Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 1,
+                    r.width.saturating_sub(2),
+                    r.height.saturating_sub(2),
+                ),
             );
         }
         Dialog::Picker(p) => {
             let r = center(area, 60, (p.items.len() as u16 + 4).min(20));
             f.render_widget(Clear, r);
-            f.render_widget(Block::default().borders(Borders::ALL).title(" OpenCode — choose folder "), r);
+            f.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" OpenCode — choose folder "),
+                r,
+            );
             let items: Vec<ListItem> = p
                 .items
                 .iter()
                 .enumerate()
                 .map(|(i, it)| {
-                    let style = if i == p.sel { Style::default().bg(Color::DarkGray) } else { Style::default() };
+                    let style = if i == p.sel {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
                     ListItem::new(Line::from(Span::styled(format!(" {it} "), style)))
                 })
                 .collect();
             f.render_widget(
                 List::new(items),
-                Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(if p.editing { 3 } else { 1 })),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 1,
+                    r.width.saturating_sub(2),
+                    r.height.saturating_sub(if p.editing { 3 } else { 1 }),
+                ),
             );
             if p.editing {
                 f.render_widget(
@@ -546,24 +798,139 @@ fn render(f: &mut Frame, app: &mut App) {
         Dialog::Model(m) => {
             let r = center(area, 50, (m.items.len() as u16 + 4).min(16));
             f.render_widget(Clear, r);
-            f.render_widget(Block::default().borders(Borders::ALL).title(" Model — Tab/Esc to close "), r);
+            f.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Model — Tab/Esc to close "),
+                r,
+            );
             let items: Vec<ListItem> = m
                 .items
                 .iter()
                 .enumerate()
                 .map(|(i, it)| {
-                    let style = if i == m.sel { Style::default().bg(Color::DarkGray) } else { Style::default() };
+                    let style = if i == m.sel {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
                     ListItem::new(Line::from(Span::styled(format!(" {it} "), style)))
                 })
                 .collect();
-            f.render_widget(List::new(items), Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)));
+            f.render_widget(
+                List::new(items),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 1,
+                    r.width.saturating_sub(2),
+                    r.height.saturating_sub(2),
+                ),
+            );
+        }
+        Dialog::Install(p) => {
+            let r = center(area, 72, (p.items.len() as u16 + 6).min(20));
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Install a model — space ticks · Enter installs · Esc "),
+                r,
+            );
+            let items: Vec<ListItem> = p
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let mark = if p.ticked[i] { "[x]" } else { "[ ]" };
+                    let state = if k.installed() { " · installed" } else { "" };
+                    let line = format!(
+                        " {mark} {:<26} {:<44}",
+                        k.label(),
+                        format!("{}{state}", k.blurb())
+                    );
+                    let style = if i == p.sel {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(Line::from(Span::styled(line, style)))
+                })
+                .collect();
+            f.render_widget(
+                List::new(items),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 1,
+                    r.width.saturating_sub(2),
+                    r.height.saturating_sub(2),
+                ),
+            );
+        }
+        Dialog::Uninstall(p) => {
+            let r = center(area, 74, (p.items.len() as u16 + 8).min(22));
+            f.render_widget(Clear, r);
+            let title = if p.confirm {
+                " Uninstall — type y to confirm · n cancels "
+            } else {
+                " Uninstall — space ticks · c caches · Enter "
+            };
+            f.render_widget(Block::default().borders(Borders::ALL).title(title), r);
+            let inner = Rect::new(
+                r.x + 1,
+                r.y + 1,
+                r.width.saturating_sub(2),
+                r.height.saturating_sub(2),
+            );
+            let items: Vec<ListItem> = p
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, (k, bytes))| {
+                    let mark = if p.ticked[i] { "[x]" } else { "[ ]" };
+                    let line = format!(
+                        " {mark} {:<28} {:>10}",
+                        k.label(),
+                        crate::models::human_bytes(*bytes)
+                    );
+                    let style = if i == p.sel {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(Line::from(Span::styled(line, style)))
+                })
+                .collect();
+            let list_h = p.items.len() as u16;
+            f.render_widget(
+                List::new(items),
+                Rect::new(inner.x, inner.y, inner.width, list_h),
+            );
+            let mut foot = vec![Line::from(format!(
+                " {} shared uv/pip caches",
+                if p.cache_all { "[x]" } else { "[ ]" }
+            ))];
+            if p.confirm {
+                foot.push(Line::from(" Delete everything marked? y / n"));
+            }
+            f.render_widget(
+                Paragraph::new(foot),
+                Rect::new(inner.x, inner.y + list_h, inner.width, 3),
+            );
         }
         Dialog::Log => {
-            let r = center(area, area.width.saturating_sub(4), area.height.saturating_sub(4));
+            let r = center(
+                area,
+                area.width.saturating_sub(4),
+                area.height.saturating_sub(4),
+            );
             f.render_widget(Clear, r);
             let inner_h = r.height.saturating_sub(2) as usize;
             let full = server::tail_log(5000);
-            let lines: Vec<&str> = if full.is_empty() { Vec::new() } else { full.lines().collect() };
+            let lines: Vec<&str> = if full.is_empty() {
+                Vec::new()
+            } else {
+                full.lines().collect()
+            };
             let total = lines.len();
             app.log_max = total.saturating_sub(inner_h);
             app.log_scroll = app.log_scroll.min(app.log_max);
@@ -572,7 +939,12 @@ fn render(f: &mut Frame, app: &mut App) {
             let title = if total == 0 {
                 " Server log · empty · Esc close ".to_string()
             } else {
-                format!(" Server log · {}-{} of {} · ↑/↓ PgUp/PgDn scroll · Esc close ", start + 1, end, total)
+                format!(
+                    " Server log · {}-{} of {} · ↑/↓ PgUp/PgDn scroll · Esc close ",
+                    start + 1,
+                    end,
+                    total
+                )
             };
             let view = lines[start..end].join("\n");
             f.render_widget(
@@ -587,17 +959,36 @@ fn render(f: &mut Frame, app: &mut App) {
         let r = center(area, 70, 10);
         f.render_widget(Clear, r);
         f.render_widget(Block::default().borders(Borders::ALL).title(" Setup "), r);
-        let inner = Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2));
+        let inner = Rect::new(
+            r.x + 1,
+            r.y + 1,
+            r.width.saturating_sub(2),
+            r.height.saturating_sub(2),
+        );
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
             .split(inner);
         f.render_widget(Paragraph::new(t.step.as_str()), rows[0]);
-        f.render_widget(Gauge::default().ratio(t.progress as f64).gauge_style(Style::default().fg(Color::Cyan)), rows[1]);
+        f.render_widget(
+            Gauge::default()
+                .ratio(t.progress as f64)
+                .gauge_style(Style::default().fg(Color::Cyan)),
+            rows[1],
+        );
         let logs: Vec<ListItem> = t
             .logs
             .iter()
-            .map(|l| ListItem::new(Line::from(Span::styled(l.clone(), Style::default().fg(Color::DarkGray)))))
+            .map(|l| {
+                ListItem::new(Line::from(Span::styled(
+                    l.clone(),
+                    Style::default().fg(Color::DarkGray),
+                )))
+            })
             .collect();
         f.render_widget(List::new(logs), rows[2]);
     }
@@ -606,7 +997,12 @@ fn render(f: &mut Frame, app: &mut App) {
 fn center(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
-    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
 }
 
 fn main_loop(term: &mut DefaultTerminal) -> Result<(), String> {
@@ -616,13 +1012,14 @@ fn main_loop(term: &mut DefaultTerminal) -> Result<(), String> {
             return Ok(());
         }
         app.tick();
-        term.draw(|f| render(f, &mut app)).map_err(|e| e.to_string())?;
-        if ratatui::crossterm::event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-            if let ratatui::crossterm::event::Event::Key(k) = ratatui::crossterm::event::read().map_err(|e| e.to_string())? {
-                if k.kind == KeyEventKind::Press {
-                    handle_key(&mut app, k.code);
-                }
-            }
+        term.draw(|f| render(f, &mut app))
+            .map_err(|e| e.to_string())?;
+        if ratatui::crossterm::event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())?
+            && let ratatui::crossterm::event::Event::Key(k) =
+                ratatui::crossterm::event::read().map_err(|e| e.to_string())?
+            && k.kind == KeyEventKind::Press
+        {
+            handle_key(&mut app, k.code);
         }
     }
 }
