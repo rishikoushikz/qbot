@@ -1183,6 +1183,12 @@ mod tests {
     }
 
     #[test]
+    fn launcher_uses_4gib_prompt_cache() {
+        let script = include_str!("assets/start-glimmer.sh");
+        assert!(script.contains("CACHE_RAM=\"${CACHE_RAM:-4096}\""));
+    }
+
+    #[test]
     fn presets_follow_free_memory() {
         assert_eq!(choose(Some(18_000)).unwrap(), Preset::Fast);
         // A 16 GB card with a normal desktop still gets the drafter, even with
