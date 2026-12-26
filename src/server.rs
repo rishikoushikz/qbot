@@ -356,7 +356,7 @@ impl Server {
         if let Some(pid) = find_pid(prof.port, &prof.model) {
             return Err(format!("model is already running (pid {pid})"));
         }
-        if port_listening(prof.port) {
+        if port_listening(prof.port) && !wait_port_free(prof.port, Duration::from_secs(5)) {
             return Err(format!("port {} is already in use", prof.port));
         }
         let mut log = std::fs::File::create(log_file()).map_err(|e| e.to_string())?;

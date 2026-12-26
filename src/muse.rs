@@ -165,10 +165,9 @@ impl Preset {
     /// The start script's variables.
     pub fn env(self) -> [(&'static str, &'static str); 3] {
         match self {
-            // 15 proposals is the engine maximum and gives the best speedup with the
-            // 4.0 bpw drafter. Keep prefill chunks at 256: 512-token chunks need enough
-            // extra scratch memory to OOM 256K + drafter on a 16 GB card when a client
-            // like OpenCode sends a ~14K-token prompt.
+            // 15 proposals is the engine maximum and gives the best measured
+            // speedup with the 4.0 bpw drafter; 7 proposals is slower (measured
+            // 222/249 T/s vs 408/367 T/s at the same prompts).
             Preset::Fast => [("KV", "Q4"), ("DRAFT_MAX", "15"), ("CHUNK", "256")],
             Preset::Low => [("KV", "Q4"), ("DRAFT_MAX", "0"), ("CHUNK", "256")],
         }
