@@ -64,7 +64,7 @@ enum Cmd {
         #[arg(short, long)]
         restart: bool,
     },
-    /// Run the one-click installer (Qwen4 on Basalt, Muse Glimmer, OpenCode)
+    /// Run the one-click installer (Qwen4 and Muse Glimmer on Basalt, OpenCode)
     Setup {
         #[arg(long)]
         ctx: Option<String>,
@@ -74,7 +74,7 @@ enum Cmd {
         /// Say what would be installed, change nothing
         #[arg(long)]
         dry_run: bool,
-        /// Build the Glimmer engine only (no model download)
+        /// Install the Basalt engine and CUDA 13 cuBLAS only (no model download)
         #[arg(long)]
         engine_only: bool,
         /// Don't ask, install everything including OpenCode
@@ -174,9 +174,7 @@ pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
     let s = Settings::load();
     let prof = s.profile().clone();
     setup::merge_opencode_for(&prof, s.ctx);
-    let api_key = if prof.is_glimmer() {
-        crate::muse::key().unwrap_or_else(|| "local".into())
-    } else if prof.api_key.trim().is_empty() {
+    let api_key = if prof.api_key.trim().is_empty() {
         "local".into()
     } else {
         prof.api_key.trim().to_string()
@@ -526,7 +524,7 @@ fn cmd_setup(
         return match crate::muse::install_engine_only(&cancel, &mut PrintProgress) {
             Ok(()) => {
                 println!(
-                    "\nMuse Glimmer's engine is built. Run `qbot setup --model muse` to fetch the model."
+                    "\nThe Basalt engine is ready. Run `qbot setup --model muse` to fetch the pack."
                 );
                 0
             }
@@ -793,18 +791,22 @@ fn cmd_doctor() -> i32 {
         "Qwen4-35B-A3B-Unbound-NVFP4".into(),
     );
 
-    let muse = crate::muse::is_installed();
+    let lacks = crate::muse::missing(&crate::muse::folder());
+    let muse = lacks.is_empty();
     info(
         "Muse Glimmer",
         muse,
         if muse {
             format!("~/local-llm/{}", crate::muse::FOLDER)
+        } else if crate::muse::folder().exists() {
+            crate::muse::missing_words(&lacks)
         } else {
             "not installed: qbot setup --model muse".into()
         },
     );
     for check in crate::muse::checks() {
-        if check.name == "GPU" || check.name == "Muse engine" {
+        // Basalt and cuBLAS are already reported above, with Qwen4's rows.
+        if matches!(check.name, "GPU" | "Basalt engine" | "CUDA 13 cuBLAS") {
             continue;
         }
         let label = format!("  {}", check.name);

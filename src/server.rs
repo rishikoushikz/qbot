@@ -190,7 +190,8 @@ pub fn wait_port_free(port: u16, timeout: Duration) -> bool {
 
 pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
     let port_str = port.to_string();
-    // Glimmer's model is a folder (`.../models/honkware-uncensored-sc`), Basalt's is one file.
+    // A model can be one file (Basalt packs) or a folder; its last path part is what shows up
+    // in the command line.
     let needle = model_file.rsplit('/').next().unwrap_or(model_file);
     let model_bytes = needle.as_bytes();
     for e in std::fs::read_dir("/proc").ok()?.flatten() {
@@ -206,12 +207,13 @@ pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
             .first()
             .map(|a| a.rsplit(|b| *b == b'/').next().unwrap_or(a));
         let is_llama = program == Some(b"llama-server");
-        let is_basalt_server = parts
-            .windows(2)
-            .any(|w| w[0] == b"-m" && w[1] == b"serve.server");
-        let is_glimmer = program == Some(b"glimmer-exl3-cpp")
-            && parts.iter().any(|a| *a == b"-m" || *a == b"--model");
-        if !is_llama && !is_basalt_server && !is_glimmer {
+        // Basalt's launcher is a Python program (`python -m serve.server`) or the `basalt`
+        // binary itself, depending on the release.
+        let is_basalt_server = program == Some(b"basalt")
+            || parts
+                .iter()
+                .any(|a| a.ends_with(b"/bin/basalt") || a.ends_with(b"serve.server"));
+        if !is_llama && !is_basalt_server {
             continue;
         }
         let matches_model =
@@ -227,20 +229,15 @@ pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
 }
 
 fn http_get(port: u16, path: &str) -> Option<(u16, String)> {
-    http_get_auth(port, path, None)
-}
-
-fn http_get_auth(port: u16, path: &str, key: Option<&str>) -> Option<(u16, String)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(1200)))
         .http_status_as_error(false)
         .build()
         .into();
-    let mut req = agent.get(&format!("http://127.0.0.1:{port}{path}"));
-    if let Some(k) = key {
-        req = req.header("Authorization", &format!("Bearer {k}"));
-    }
-    let mut r = req.call().ok()?;
+    let mut r = agent
+        .get(&format!("http://127.0.0.1:{port}{path}"))
+        .call()
+        .ok()?;
     let code = r.status().as_u16();
     let body = r.body_mut().read_to_string().unwrap_or_default();
     Some((code, body))
@@ -372,52 +369,20 @@ impl Server {
             if !lacks.is_empty() {
                 return Err(crate::muse::missing_words(&lacks));
             }
-            let preset = crate::muse::choose(crate::muse::free_vram_mib())?;
             let script = crate::store::root().join(prof.script_rel());
             let mut cmd = Command::new(&script);
             cmd.current_dir(crate::muse::folder())
                 .env("CTX", ctx_size.to_string())
                 .env("PORT", prof.port.to_string());
-            for (k, v) in preset.env() {
-                cmd.env(k, v);
-            }
-            for k in ["GLIMMER_MODEL", "GLIMMER_DRAFT", "CACHE_RAM", "EFFORT"] {
-                cmd.env_remove(k);
-            }
+            cmd.env_remove("GLIMMER_PACK");
             let extra: Vec<&str> = prof.extra_args.split_whitespace().collect();
             cmd.args(extra);
             let _ = writeln!(
                 log,
-                "[qbot] Muse Glimmer starts in {} memory ({})",
-                preset.name(),
-                crate::models::human_bytes(crate::muse::free_vram_mib().unwrap_or(0) * 1024 * 1024)
+                "[qbot] Muse Glimmer starts on Basalt ({} pack)",
+                crate::models::human_bytes(crate::muse::MODEL_BYTES)
             );
             let _ = log.flush();
-            // The engine makes its API key at startup; OpenCode needs the real one, not a placeholder.
-            let ctx = ctx_size;
-            let port = prof.port;
-            std::thread::spawn(move || {
-                let base = format!("http://127.0.0.1:{port}/v1");
-                for _ in 0..40 {
-                    if let Some(k) = crate::muse::key() {
-                        // Only refresh a provider OpenCode already has; never create its config.
-                        if let Some(current) = crate::setup::opencode_key("glimmer")
-                            && current != k
-                        {
-                            crate::setup::merge_opencode(
-                                ("glimmer", "Glimmer (Local)"),
-                                &base,
-                                &k,
-                                "glimmer",
-                                "Muse Glimmer 1.5 30B (Local)",
-                                ctx,
-                            );
-                        }
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            });
             cmd.stdin(Stdio::null())
                 .stdout(log)
                 .stderr(log2)
@@ -575,7 +540,6 @@ fn poll(
     drop(guard);
     let pid = find_pid(prof.port, &prof.model);
     let since_stop = *stopping.lock().unwrap();
-    let mut glimmer_ctx = None;
     let status = match (pid, since_stop) {
         (None, _) => {
             let was_stopping = since_stop.is_some();
@@ -599,19 +563,6 @@ fn poll(
             }
             Status::Stopping
         }
-        (Some(_), None) if prof.is_glimmer() => {
-            let key = crate::muse::key();
-            match http_get_auth(prof.port, "/v1/models", key.as_deref()) {
-                Some((200, body)) => match crate::muse::context_in(&body) {
-                    Some(n) => {
-                        glimmer_ctx = Some(n);
-                        Status::Ready
-                    }
-                    None => Status::Loading,
-                },
-                _ => Status::Loading,
-            }
-        }
         (Some(_), None) => match http_get(prof.port, "/health") {
             Some((200, ref body)) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
@@ -627,22 +578,10 @@ fn poll(
             _ => Status::Loading,
         },
     };
-    let mut n_ctx = glimmer_ctx;
-    let mut mtp = prof.is_glimmer().then_some(false);
+    let mut n_ctx = None;
+    let mut mtp = None;
     if status == Status::Ready && info.lock().unwrap().status != Status::Ready {
-        if prof.is_glimmer() {
-            if let Some(pid) = pid
-                && let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline"))
-            {
-                let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
-                let draft = args
-                    .windows(2)
-                    .find(|w| w[0] == b"--draft")
-                    .and_then(|w| std::str::from_utf8(w[1]).ok())
-                    .and_then(|v| v.parse::<u64>().ok());
-                mtp = Some(draft.is_some_and(|n| n > 0));
-            }
-        } else if let Some((200, body)) = http_get(prof.port, "/health")
+        if let Some((200, body)) = http_get(prof.port, "/health")
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
         {
             if let Some(mc) = v["max_context"].as_u64() {

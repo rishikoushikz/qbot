@@ -1,6 +1,6 @@
 //! Headless installer for NVIDIA RTX 50-series (Blackwell): installs uv, Basalt (latest
-//! Linux x64), CUDA 13 cuBLAS (no sudo needed), Qwen4-35B-A3B-Unbound-NVFP4.basalt, and
-//! wires OpenCode to the local Basalt endpoint.
+//! Linux x64), CUDA 13 cuBLAS (no sudo needed), the Qwen4 and/or Muse Glimmer Basalt packs,
+//! and wires OpenCode to the local endpoints.
 use crate::server;
 use crate::store::{ModelProfile, root};
 use std::os::unix::fs::PermissionsExt;
@@ -128,8 +128,8 @@ pub struct SetupOptions {
     pub dry_run: bool,
 }
 
-/// Installs the chosen models (Qwen4 on Basalt, Muse Glimmer on its own engine) and then wires
-/// OpenCode to them. What was already installed is left alone.
+/// Installs the chosen models (both served by Basalt) and then wires OpenCode to them. What was
+/// already installed is left alone.
 pub fn run_setup(
     cancel: &Arc<AtomicBool>,
     opts: &SetupOptions,
@@ -154,7 +154,7 @@ pub fn run_setup(
         return Ok(Vec::new());
     }
 
-    // A missing toolkit or too little disk should stop us before anything is written.
+    // A card that can't run the pack should stop us before anything is written.
     if opts.models.contains(&ModelKind::Muse) {
         crate::muse::plan()?;
     }
@@ -173,7 +173,7 @@ pub fn run_setup(
         let ctx = if opts.ctx_size > 0 {
             opts.ctx_size
         } else {
-            262144
+            131072
         };
         profiles.push(crate::muse::install(ctx, cancel, p)?);
         persist_profiles(&profiles, &opts.models);
@@ -218,11 +218,10 @@ pub fn run_setup(
             p.log("Added the Basalt provider to ~/.config/opencode/opencode.json (existing settings preserved).".into());
         }
         if opts.models.contains(&ModelKind::Muse) {
-            let key = crate::muse::key().unwrap_or_else(|| "local".into());
             merge_opencode(
                 ("glimmer", "Glimmer (Local)"),
                 &format!("http://127.0.0.1:{}/v1", crate::muse::PORT),
-                &key,
+                "local",
                 "glimmer",
                 "Muse Glimmer 1.5 30B (Local)",
                 opts.ctx_size.max(32768),
@@ -487,8 +486,8 @@ pub fn merge_opencode_config(
     );
 }
 
-/// Adds the active profile to OpenCode under its own provider (Glimmer uses its own port and
-/// engine-generated API key, not Basalt's placeholder).
+/// Adds the active profile to OpenCode under its own provider (Glimmer has its own port and
+/// keeps Basalt's `local` placeholder key).
 pub fn merge_opencode_for(profile: &ModelProfile, ctx_size: u64) {
     let base_url = if profile.is_remote {
         profile.base_url.trim_end_matches('/').to_string()
@@ -496,17 +495,12 @@ pub fn merge_opencode_for(profile: &ModelProfile, ctx_size: u64) {
         format!("http://127.0.0.1:{}/v1", profile.port)
     };
     if profile.is_glimmer() {
-        let key = crate::muse::key()
-            .filter(|k| !k.is_empty())
-            .or_else(|| {
-                let k = profile.api_key.trim();
-                (!k.is_empty()).then(|| k.to_string())
-            })
-            .unwrap_or_else(|| "local".into());
+        let key = profile.api_key.trim();
+        let key = if key.is_empty() { "local" } else { key };
         merge_opencode(
             ("glimmer", "Glimmer (Local)"),
             &base_url,
-            &key,
+            key,
             "glimmer",
             "Muse Glimmer 1.5 30B (Local)",
             ctx_size.max(32768),
@@ -611,7 +605,7 @@ fn merge_opencode_at(
     if !models.is_object() {
         *models = serde_json::json!({});
     }
-    let mut model = serde_json::json!({
+    let model = serde_json::json!({
         "name": model_name,
         "modelID": model_id,
         "limit": { "context": ctx_size, "output": 32768 },
@@ -621,15 +615,6 @@ fn merge_opencode_at(
             "tools": true
         }
     });
-    // Speculative decoding needs close-to-greedy target sampling: OpenCode's
-    // default temperature/top-k rejects most Muse drafts and cuts speed ~3x.
-    if provider == "glimmer" {
-        model["body"] = serde_json::json!({
-            "temperature": 0.0,
-            "top_p": 1.0,
-            "top_k": 1
-        });
-    }
     models
         .as_object_mut()
         .unwrap()
@@ -654,16 +639,6 @@ fn merge_opencode_at(
     }
 
     save_json(&cfg_path, &root);
-}
-
-/// The API key OpenCode's config currently holds for one of our providers.
-pub fn opencode_key(provider: &str) -> Option<String> {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let text = std::fs::read_to_string(home.join(".config/opencode/opencode.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v["providers"][provider]["settings"]["apiKey"]
-        .as_str()
-        .map(String::from)
 }
 
 /// Removes only the given models (and the provider, when it has no models left) from OpenCode's
@@ -728,7 +703,7 @@ fn save_json(path: &Path, value: &serde_json::Value) {
     }
 }
 
-fn install_basalt(
+pub(crate) fn install_basalt(
     cancel: &Arc<AtomicBool>,
     uv_bin: &Path,
     p: &mut dyn Progress,
@@ -810,7 +785,10 @@ fn install_basalt(
     Ok(())
 }
 
-fn install_cublas13(cancel: &Arc<AtomicBool>, p: &mut dyn Progress) -> Result<(), String> {
+pub(crate) fn install_cublas13(
+    cancel: &Arc<AtomicBool>,
+    p: &mut dyn Progress,
+) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -1093,13 +1071,10 @@ mod tests {
             "http://127.0.0.1:8099/v1"
         );
         assert!(root["providers"]["glimmer"]["models"]["glimmer"].is_object());
-        assert_eq!(
-            root["providers"]["glimmer"]["models"]["glimmer"]["body"]["top_k"],
-            1
-        );
-        assert_eq!(
-            root["providers"]["glimmer"]["models"]["glimmer"]["body"]["temperature"],
-            0.0
+        assert!(
+            root["providers"]["glimmer"]["models"]["glimmer"]
+                .get("body")
+                .is_none()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,7 @@
 //! The models qbot can install: what each one is, how big it is and whether it's here.
 //!
-//! Qwen4 runs on Basalt (`~/local-llm/basalt`); Muse Glimmer 1.5 30B runs on its own engine
-//! (`~/local-llm/glimmer-exl3-cpp`, see [`crate::muse`]).
+//! Both models run on Basalt (`~/local-llm/basalt`): Qwen4 from `~/local-llm/models`, Muse
+//! Glimmer 1.5 30B from its own `~/local-llm/glimmer-basalt` folder (see [`crate::muse`]).
 use crate::muse;
 use crate::server;
 use crate::store::{self, Engine, ModelProfile};
@@ -26,7 +26,7 @@ impl ModelKind {
     pub fn blurb(self) -> &'static str {
         match self {
             ModelKind::Qwen4 => "Basalt engine · NVFP4 · ~34 GB · fast coding",
-            ModelKind::Muse => "Glimmer engine · EXL3 · ~23 GB · needs CUDA toolkit",
+            ModelKind::Muse => "Basalt engine · NVFP4 · ~19 GB · drafter bundled",
         }
     }
 
@@ -34,7 +34,7 @@ impl ModelKind {
     pub fn approx_bytes(self) -> u64 {
         match self {
             ModelKind::Qwen4 => 36_500_000_000,
-            ModelKind::Muse => 23_200_000_000,
+            ModelKind::Muse => 21_500_000_000,
         }
     }
 
@@ -50,9 +50,7 @@ impl ModelKind {
     pub fn installed(self) -> bool {
         match self {
             ModelKind::Qwen4 => {
-                crate::setup::has_basalt_model()
-                    || server::has_basalt()
-                    || store::root().join("start-server.sh").is_file()
+                crate::setup::has_basalt_model() || store::root().join("start-server.sh").is_file()
             }
             ModelKind::Muse => muse::is_installed(),
         }
@@ -71,7 +69,6 @@ impl ModelKind {
             ModelKind::Qwen4 => {
                 let mut out = vec![
                     root.join("models").join(server::MODEL_FILE),
-                    root.join("basalt"),
                     root.join("start-server.sh"),
                     root.join("basalt_config.json"),
                 ];
@@ -79,7 +76,11 @@ impl ModelKind {
                 out.dedup();
                 out
             }
-            ModelKind::Muse => vec![muse::folder()],
+            ModelKind::Muse => {
+                // The Basalt engine itself is shared with Qwen4; uninstall keeps it while the
+                // other model still needs it. The pre-Basalt engine folder is ours to reclaim.
+                vec![muse::folder(), muse::legacy_folder()]
+            }
         }
     }
 

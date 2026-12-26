@@ -31,20 +31,41 @@ pub fn targets(kinds: &[ModelKind]) -> Vec<Target> {
         .collect()
 }
 
+/// The Hugging Face cache folders the Muse releases use (the current Basalt pack, then the two
+/// pre-Basalt repositories an upgrade may still carry).
+fn muse_cache_names() -> [&'static str; 3] {
+    [
+        "models--mehultex--Muse-Glimmer-1.5-30B-Uncensored-Basalt",
+        "models--Honkware--Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw",
+        "models--aktor-lab--Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed",
+    ]
+}
+
 /// The caches that belong to these models (Hugging Face) and, when asked, the shared ones.
 pub fn cache_paths(kinds: &[ModelKind], cache_all: bool) -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut out = Vec::new();
     if kinds.contains(&ModelKind::Muse) {
         let hub = home.join(".cache/huggingface/hub");
-        out.push(hub.join("models--Honkware--Muse-Glimmer-1.5-30B-Uncensored-exl3-SC-3.0bpw"));
-        out.push(hub.join("models--aktor-lab--Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed"));
+        out.extend(muse_cache_names().map(|n| hub.join(n)));
     }
     if cache_all {
         out.push(home.join(".cache/uv"));
         out.push(home.join(".cache/pip"));
     }
     out.into_iter().filter(|p| p.exists()).collect()
+}
+
+/// The Basalt runtime is shared by both models: it goes only when neither stays installed.
+fn shared_paths(kinds: &[ModelKind]) -> Vec<PathBuf> {
+    let mut needed = ModelKind::ALL
+        .into_iter()
+        .filter(|k| !kinds.contains(k) && k.has_files());
+    if needed.next().is_some() {
+        return Vec::new();
+    }
+    let basalt = store::root().join("basalt");
+    basalt.exists().then_some(basalt).into_iter().collect()
 }
 
 /// What would be removed, for a confirmation before anything is deleted.
@@ -54,6 +75,9 @@ pub fn manifest(kinds: &[ModelKind], cache_all: bool) -> Vec<(String, PathBuf, u
         for p in &t.paths {
             out.push((t.kind.label().to_string(), p.clone(), models::size_of(p)));
         }
+    }
+    for p in shared_paths(kinds) {
+        out.push(("shared".into(), p.clone(), models::size_of(&p)));
     }
     for p in cache_paths(kinds, cache_all) {
         out.push(("cache".into(), p.clone(), models::size_of(&p)));
@@ -111,16 +135,17 @@ pub fn run(kinds: &[ModelKind], cache_all: bool, p: &mut dyn Progress) -> Result
     }
     let root = store::root();
     let _lock = setup::Lock::acquire()?;
-    // Refuse somebody else's Glimmer folder before anything is changed.
-    if kinds.contains(&ModelKind::Muse)
-        && crate::muse::folder().exists()
-        && !crate::muse::owns_folder()
-    {
-        return Err(format!(
-            "~/local-llm/{} wasn't made by qbot (no {}). Move it away yourself, then uninstall.",
-            crate::muse::FOLDER,
-            crate::muse::MARK
-        ));
+    // Refuse somebody else's Glimmer folders before anything is changed.
+    if kinds.contains(&ModelKind::Muse) {
+        for dir in [crate::muse::folder(), crate::muse::legacy_folder()] {
+            if dir.exists() && !crate::muse::owns(&dir) {
+                return Err(format!(
+                    "{} wasn't made by qbot (no {}). Move it away yourself, then uninstall.",
+                    dir.display(),
+                    crate::muse::MARK
+                ));
+            }
+        }
     }
 
     stop_servers(kinds, p)?;
@@ -153,6 +178,22 @@ pub fn run(kinds: &[ModelKind], cache_all: bool, p: &mut dyn Progress) -> Result
                 }
                 Err(e) => return Err(format!("Couldn't remove {}: {e}", path.display())),
             }
+        }
+    }
+
+    // The shared Basalt runtime, only once neither model needs it.
+    for path in shared_paths(kinds) {
+        let bytes = models::size_of(&path);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                removed += bytes;
+                p.log(format!(
+                    "Removed the shared Basalt runtime {} ({})",
+                    path.display(),
+                    models::human_bytes(bytes)
+                ));
+            }
+            Err(e) => p.log(format!("Couldn't remove {}: {e}", path.display())),
         }
     }
 
@@ -228,12 +269,10 @@ mod tests {
     }
 
     #[test]
-    fn cache_list_names_the_two_muse_repositories() {
-        let caches = cache_paths(&[ModelKind::Muse], false);
-        assert!(
-            caches
-                .iter()
-                .all(|p| p.to_string_lossy().contains("Muse-Glimmer"))
-        );
+    fn cache_list_names_the_muse_repositories() {
+        let names = muse_cache_names();
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|n| n.contains("Muse-Glimmer")));
+        assert!(names[0].starts_with("models--mehultex--"));
     }
 }
