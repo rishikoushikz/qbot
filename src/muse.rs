@@ -1183,9 +1183,9 @@ mod tests {
     }
 
     #[test]
-    fn launcher_uses_4gib_prompt_cache() {
+    fn launcher_uses_6gib_prompt_cache() {
         let script = include_str!("assets/start-glimmer.sh");
-        assert!(script.contains("CACHE_RAM=\"${CACHE_RAM:-4096}\""));
+        assert!(script.contains("CACHE_RAM=\"${CACHE_RAM:-6144}\""));
     }
 
     #[test]
