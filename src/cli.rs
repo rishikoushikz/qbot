@@ -165,7 +165,7 @@ fn wait_ready(server: &Server, timeout: Duration) -> bool {
     false
 }
 
-/// Merge the Basalt provider into ~/.config/opencode/opencode.json and run OpenCode in `dir`.
+/// Merge the active model's provider into ~/.config/opencode/opencode.json and run OpenCode in `dir`.
 pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
     let path = Path::new(dir);
     if !path.is_dir() {
@@ -173,23 +173,14 @@ pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
     }
     let s = Settings::load();
     let prof = s.profile().clone();
-    let base_url = if prof.is_remote {
-        prof.base_url.trim_end_matches('/').to_string()
+    setup::merge_opencode_for(&prof, s.ctx);
+    let api_key = if prof.is_glimmer() {
+        crate::muse::key().unwrap_or_else(|| "local".into())
+    } else if prof.api_key.trim().is_empty() {
+        "local".into()
     } else {
-        format!("http://127.0.0.1:{}/v1", prof.port)
+        prof.api_key.trim().to_string()
     };
-    let api_key = if prof.api_key.trim().is_empty() {
-        "local"
-    } else {
-        prof.api_key.trim()
-    };
-    setup::merge_opencode_config(
-        &base_url,
-        api_key,
-        prof.api_model_id(),
-        &prof.name,
-        s.ctx.max(4096),
-    );
 
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let bin = if home.join(".local/bin/opencode").is_file() {

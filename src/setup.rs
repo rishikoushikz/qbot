@@ -487,6 +487,46 @@ pub fn merge_opencode_config(
     );
 }
 
+/// Adds the active profile to OpenCode under its own provider (Glimmer uses its own port and
+/// engine-generated API key, not Basalt's placeholder).
+pub fn merge_opencode_for(profile: &ModelProfile, ctx_size: u64) {
+    let base_url = if profile.is_remote {
+        profile.base_url.trim_end_matches('/').to_string()
+    } else {
+        format!("http://127.0.0.1:{}/v1", profile.port)
+    };
+    if profile.is_glimmer() {
+        let key = crate::muse::key()
+            .filter(|k| !k.is_empty())
+            .or_else(|| {
+                let k = profile.api_key.trim();
+                (!k.is_empty()).then(|| k.to_string())
+            })
+            .unwrap_or_else(|| "local".into());
+        merge_opencode(
+            ("glimmer", "Glimmer (Local)"),
+            &base_url,
+            &key,
+            "glimmer",
+            "Muse Glimmer 1.5 30B (Local)",
+            ctx_size.max(32768),
+        );
+    } else {
+        let api_key = if profile.api_key.trim().is_empty() {
+            "local"
+        } else {
+            profile.api_key.trim()
+        };
+        merge_opencode_config(
+            &base_url,
+            api_key,
+            profile.api_model_id(),
+            &profile.name,
+            ctx_size.max(4096),
+        );
+    }
+}
+
 /// Adds (or refreshes) one local model in OpenCode's config, preserving everything else.
 pub fn merge_opencode(
     (provider, provider_name): (&str, &str),
@@ -584,6 +624,24 @@ fn merge_opencode_at(
             }
         }),
     );
+
+    // Older qbot builds wrote the Glimmer entry under Basalt and pointed Basalt at port 8099.
+    // Clean that up whenever either local provider is refreshed.
+    if (provider == "glimmer" || provider == "basalt")
+        && let Some(providers) = obj.get_mut("providers").and_then(|p| p.as_object_mut())
+        && let Some(basalt) = providers.get_mut("basalt").and_then(|p| p.as_object_mut())
+    {
+        if let Some(map) = basalt.get_mut("models").and_then(|m| m.as_object_mut()) {
+            map.remove("glimmer");
+        }
+        let glimmer_url = format!("http://127.0.0.1:{}/v1", crate::muse::PORT);
+        let basalt_url = format!("http://127.0.0.1:{}/v1", crate::server::PORT);
+        if let Some(settings) = basalt.get_mut("settings").and_then(|s| s.as_object_mut())
+            && settings.get("baseURL").and_then(|u| u.as_str()) == Some(glimmer_url.as_str())
+        {
+            settings.insert("baseURL".into(), serde_json::json!(basalt_url));
+        }
+    }
 
     save_json(&cfg_path, &root);
 }
@@ -972,6 +1030,59 @@ mod tests {
         assert!(root.get("model").is_none());
 
         assert!(!remove_opencode_at(&dir, "glimmer", &["glimmer"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glimmer_provider_repairs_misplaced_basalt_entry() {
+        let dir = std::env::temp_dir().join(format!("qbot-glimmer-fix-{}", std::process::id()));
+        let cfg_dir = dir.join(".config/opencode");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("opencode.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "providers": {
+                "basalt": {
+                  "name": "Basalt (Local)",
+                  "settings": { "baseURL": "http://127.0.0.1:8099/v1", "apiKey": "local" },
+                  "models": { "glimmer": { "modelID": "glimmer" }, "qwen4-unbound": { "modelID": "qwen4-unbound" } }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        merge_opencode_at(
+            &dir,
+            ("glimmer", "Glimmer (Local)"),
+            "http://127.0.0.1:8099/v1",
+            "real-key",
+            "glimmer",
+            "Muse Glimmer 1.5 30B (Local)",
+            262144,
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(
+            root["providers"]["basalt"]["models"]
+                .get("glimmer")
+                .is_none()
+        );
+        assert!(root["providers"]["basalt"]["models"]["qwen4-unbound"].is_object());
+        assert_eq!(
+            root["providers"]["basalt"]["settings"]["baseURL"],
+            "http://127.0.0.1:1200/v1"
+        );
+        assert_eq!(
+            root["providers"]["glimmer"]["settings"]["apiKey"],
+            "real-key"
+        );
+        assert_eq!(
+            root["providers"]["glimmer"]["settings"]["baseURL"],
+            "http://127.0.0.1:8099/v1"
+        );
+        assert!(root["providers"]["glimmer"]["models"]["glimmer"].is_object());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
