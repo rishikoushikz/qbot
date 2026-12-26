@@ -148,6 +148,46 @@ pub fn detect_gpu_full() -> Option<(String, u64, String)> {
     Some((name, mib, cap))
 }
 
+/// Whether something is listening on `port` on loopback.
+///
+/// `/proc/net/tcp` is used instead of trying to bind the port: a recently
+/// closed connection can leave a TIME_WAIT entry, and a plain bind would then
+/// report the port as busy even though the engine has already exited.
+pub fn port_listening(port: u16) -> bool {
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|path| {
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            text.lines().skip(1).any(|line| {
+                let mut fields = line.split_whitespace();
+                let _sl = fields.next();
+                let Some(local) = fields.next() else {
+                    return false;
+                };
+                let _remote = fields.next();
+                let Some(state) = fields.next() else {
+                    return false;
+                };
+                state == "0A"
+                    && local
+                        .rsplit_once(':')
+                        .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
+                        == Some(port)
+            })
+        })
+    })
+}
+
+/// Wait until the engine's port is released after a stop.
+pub fn wait_port_free(port: u16, timeout: Duration) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < timeout {
+        if !port_listening(port) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
 pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
     let port_str = port.to_string();
     // Glimmer's model is a folder (`.../models/honkware-uncensored-sc`), Basalt's is one file.
@@ -315,6 +355,9 @@ impl Server {
         // unmanaged.
         if let Some(pid) = find_pid(prof.port, &prof.model) {
             return Err(format!("model is already running (pid {pid})"));
+        }
+        if port_listening(prof.port) {
+            return Err(format!("port {} is already in use", prof.port));
         }
         let mut log = std::fs::File::create(log_file()).map_err(|e| e.to_string())?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;

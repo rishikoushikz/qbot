@@ -337,6 +337,10 @@ fn cmd_ctx(size: &str, restart: bool) -> i32 {
         {
             std::thread::sleep(Duration::from_millis(300));
         }
+        if !server::wait_port_free(prof.port, Duration::from_secs(10)) {
+            eprintln!("error: port {} is still in use", prof.port);
+            return 1;
+        }
         if let Err(e) = server.start(n) {
             eprintln!("error restarting: {e}");
             return 1;
@@ -461,6 +465,10 @@ fn cmd_use(name: &str, restart: bool) -> i32 {
             && server::find_pid(prof.port, &prof.model).is_some()
         {
             std::thread::sleep(Duration::from_millis(300));
+        }
+        if !server::wait_port_free(prof.port, Duration::from_secs(10)) {
+            eprintln!("error: port {} is still in use", prof.port);
+            return 1;
         }
         if let Err(e) = server.start(s.ctx) {
             eprintln!("error restarting: {e}");
