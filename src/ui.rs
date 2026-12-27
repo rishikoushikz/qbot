@@ -71,13 +71,19 @@ struct UninstallPicker {
     confirm: bool,
 }
 
+struct PresetPicker {
+    sel: usize,
+}
+
 enum Dialog {
     None,
     ConfirmRestart(u64),
+    ConfirmPreset(crate::muse::Preset),
     Picker(Picker),
     Model(ModelPicker),
     Install(InstallPicker),
     Uninstall(UninstallPicker),
+    Preset(PresetPicker),
     Log,
 }
 
@@ -93,6 +99,11 @@ struct App {
     log_scroll: usize,
     log_max: usize,
     quit: bool,
+    /// Cached free VRAM for the preset preview; refreshed in `tick()`.
+    preset_free: Option<u64>,
+    preset_free_at: Option<Instant>,
+    /// The preset the last start resolved to (Automatic → Fast/Low), while running.
+    last_resolved: Option<crate::muse::Preset>,
 }
 
 impl App {
@@ -119,7 +130,90 @@ impl App {
             log_scroll: 0,
             log_max: 0,
             quit: false,
+            preset_free: None,
+            preset_free_at: None,
+            last_resolved: None,
         }
+    }
+
+    fn active_preset(&self) -> crate::muse::Preset {
+        crate::muse::Preset::parse(&self.settings.profile().preset)
+    }
+
+    /// What the next start would resolve to, from the cached free VRAM.
+    fn preset_preview(&self) -> Result<crate::muse::Preset, String> {
+        crate::muse::choose(self.active_preset(), self.preset_free)
+    }
+
+    fn refresh_preset_free(&mut self) {
+        if self
+            .preset_free_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.preset_free = crate::muse::free_vram_mib();
+            self.preset_free_at = Some(Instant::now());
+        }
+    }
+
+    /// The preset line shown before start: saved pick, resolved preset (or a
+    /// not-enough-VRAM warning), and the launch summary. Glimmer only.
+    fn preset_display(&self) -> Option<(String, Color)> {
+        let prof = self.settings.profile();
+        if !prof.is_glimmer() {
+            return None;
+        }
+        let pick = self.active_preset();
+        let running = self.running();
+        let resolved: Option<crate::muse::Preset> = if running {
+            self.last_resolved
+        } else {
+            self.preset_preview().ok()
+        };
+        let mut text = format!("preset: {}", pick.name());
+        if pick == crate::muse::Preset::Auto {
+            match resolved {
+                Some(r) => {
+                    text.push_str(&format!(" → {} · {}", r.name(), r.summary()));
+                    if running {
+                        text.push_str(" (running)");
+                    }
+                }
+                None => {
+                    text.push_str(" → not enough free VRAM");
+                    if running {
+                        text.push_str(" (running)");
+                    }
+                }
+            }
+        } else if let Some(r) = resolved {
+            text.push_str(&format!(" · {}", r.summary()));
+            if running {
+                text.push_str(" (running)");
+            }
+        }
+        if !running {
+            if let Some(free) = self.preset_free {
+                text.push_str(&format!(" · {:.1} GB free", free as f64 / 1024.0));
+            } else if pick == crate::muse::Preset::Auto {
+                text.push_str(" · free VRAM unknown");
+            }
+        }
+        let color = if !running && pick == crate::muse::Preset::Auto && resolved.is_none() {
+            Color::Red
+        } else {
+            Color::Cyan
+        };
+        Some((text, color))
+    }
+
+    fn save_preset(&mut self, p: crate::muse::Preset) -> bool {
+        if let Some(profile) = self.settings.profiles.get_mut(self.settings.active_profile) {
+            profile.preset = p.key().into();
+        } else {
+            return false;
+        }
+        self.settings.save();
+        true
     }
 
     fn running(&self) -> bool {
@@ -157,8 +251,19 @@ impl App {
         }
         self.settings.ctx = self.ctx_sel;
         self.settings.save();
+        // What this start will resolve to (fresh, not the cached preview).
+        let resolved = if prof.is_glimmer() {
+            crate::muse::choose(
+                crate::muse::Preset::parse(&prof.preset),
+                crate::muse::free_vram_mib(),
+            )
+            .ok()
+        } else {
+            None
+        };
         match self.server.start(self.ctx_sel) {
             Ok(()) => {
+                self.last_resolved = resolved;
                 self.touch();
                 self.msg = format!("Starting ({} ctx)…", crate::cli::ctx_label(self.ctx_sel));
             }
@@ -167,6 +272,7 @@ impl App {
     }
 
     fn stop_model(&mut self) {
+        self.last_resolved = None;
         match self.server.info().status {
             Status::Stopped => {
                 self.msg = "Model is already stopped.".into();
@@ -204,6 +310,13 @@ impl App {
         self.msg = format!("Restarting with {} ctx…", crate::cli::ctx_label(n));
         let server = self.server.handle();
         let prof = self.settings.profile().clone();
+        if prof.is_glimmer() {
+            self.last_resolved = crate::muse::choose(
+                crate::muse::Preset::parse(&prof.preset),
+                crate::muse::free_vram_mib(),
+            )
+            .ok();
+        }
         std::thread::spawn(move || {
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_secs(20) {
@@ -213,6 +326,67 @@ impl App {
                 std::thread::sleep(Duration::from_millis(300));
             }
             let _ = server.start(n);
+        });
+    }
+
+    fn open_preset_picker(&mut self) {
+        if self.setup_task.is_some() {
+            return;
+        }
+        let prof = self.settings.profile();
+        if !prof.is_glimmer() {
+            self.msg = "Preset is for Muse Glimmer only.".into();
+            return;
+        }
+        let sel = crate::muse::Preset::ALL
+            .iter()
+            .position(|p| *p == self.active_preset())
+            .unwrap_or(0);
+        self.dialog = Dialog::Preset(PresetPicker { sel });
+    }
+
+    fn apply_preset(&mut self, p: crate::muse::Preset) {
+        if self.running() {
+            self.dialog = Dialog::ConfirmPreset(p);
+            return;
+        }
+        if self.save_preset(p) {
+            self.last_resolved = None;
+            self.msg = if p == crate::muse::Preset::Auto {
+                match self.preset_preview() {
+                    Ok(r) => format!(
+                        "Preset set to Automatic — next start will use {} ({}).",
+                        r.name(),
+                        r.summary()
+                    ),
+                    Err(e) => format!("Preset set to Automatic — {e}"),
+                }
+            } else {
+                format!("Preset set to {} — next start will use it.", p.name())
+            };
+        }
+    }
+
+    fn apply_preset_restart(&mut self, p: crate::muse::Preset) {
+        self.save_preset(p);
+        // Capture the resolved preset before stopping frees the card.
+        let resolved = crate::muse::choose(p, crate::muse::free_vram_mib()).ok();
+        self.stop_model();
+        self.msg = format!("Restarting with {}…", p.name());
+        let server = self.server.handle();
+        let prof = self.settings.profile().clone();
+        self.server.set_profile(prof.clone());
+        self.last_resolved = resolved;
+        let ctx = self.ctx_sel;
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(20) {
+                if server::find_pid(prof.port, &prof.model).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let _ = server.start(ctx);
         });
     }
 
@@ -274,6 +448,7 @@ impl App {
         self.ctx_sel = crate::models::clamp_ctx(kind, self.ctx_sel);
         self.settings.ctx = self.ctx_sel;
         self.settings.save();
+        self.last_resolved = None;
         let was_running = self.running();
         if was_running {
             self.server.stop();
@@ -287,6 +462,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.refresh_preset_free();
         // Settle transient start/stop messages once the state transition finishes.
         let st = self.server.info().status;
         let transient = self.msg == "Stopping…"
@@ -359,6 +535,7 @@ impl App {
                         self.msg = r.unwrap_or_else(|e| format!("setup error: {e}"));
                         // A finished install/uninstall changed the profiles on disk.
                         self.settings = Settings::load();
+                        self.last_resolved = None;
                         self.server.set_profile(self.settings.profile());
                         done = true;
                     }
@@ -484,6 +661,7 @@ fn handle_key(app: &mut App, code: KeyCode) {
             }
             KeyCode::Char('u') => app.open_install(),
             KeyCode::Char('U') => app.open_uninstall(),
+            KeyCode::Char('p') => app.open_preset_picker(),
             _ => {}
         },
         Dialog::ConfirmRestart(n) => match code {
@@ -493,6 +671,28 @@ fn handle_key(app: &mut App, code: KeyCode) {
                 app.apply_ctx_restart(n);
             }
             KeyCode::Char('n') | KeyCode::Esc => app.dialog = Dialog::None,
+            _ => {}
+        },
+        Dialog::ConfirmPreset(p) => match code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let p = *p;
+                app.dialog = Dialog::None;
+                app.apply_preset_restart(p);
+            }
+            KeyCode::Char('n') | KeyCode::Esc => app.dialog = Dialog::None,
+            _ => {}
+        },
+        Dialog::Preset(p) => match code {
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => {
+                p.sel = (p.sel + 1).min(crate::muse::Preset::ALL.len() - 1);
+            }
+            KeyCode::Enter => {
+                let preset = crate::muse::Preset::ALL[p.sel];
+                app.dialog = Dialog::None;
+                app.apply_preset(preset);
+            }
+            KeyCode::Esc => app.dialog = Dialog::None,
             _ => {}
         },
         Dialog::Picker(p) => {
@@ -772,20 +972,19 @@ fn render(f: &mut Frame, app: &mut App) {
         ctx_row.push(seg((b'1' + i as u8) as char, *n, label));
     }
     ctx_row.push(Span::raw(
-        "  s start · x stop · o OpenCode · Tab model · l log · u install · U uninstall · q quit",
+        "  s start · x stop · p preset · o OpenCode · Tab model · l log · u install · U uninstall · q quit",
     ));
+    let mut lines = vec![Line::from(ctx_row)];
+    if let Some((text, color)) = app.preset_display() {
+        lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
+    }
     let msg = if app.msg.is_empty() {
         " ".to_string()
     } else {
         app.msg.clone()
     };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(ctx_row),
-            Line::from(Span::styled(msg, Style::default().fg(Color::Yellow))),
-        ]),
-        rows[3],
-    );
+    lines.push(Line::from(Span::styled(msg, Style::default().fg(Color::Yellow))));
+    f.render_widget(Paragraph::new(lines), rows[3]);
 
     match &app.dialog {
         Dialog::ConfirmRestart(n) => {
@@ -806,6 +1005,73 @@ fn render(f: &mut Frame, app: &mut App) {
                     r.width.saturating_sub(2),
                     r.height.saturating_sub(2),
                 ),
+            );
+        }
+        Dialog::ConfirmPreset(p) => {
+            let r = center(area, 52, 6);
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Block::default().borders(Borders::ALL).title(" Restart? "),
+                r,
+            );
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(format!(
+                        "Restart with {} ({})?",
+                        p.name(),
+                        p.summary()
+                    )),
+                    Line::from("y: restart · n: cancel"),
+                ]),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 1,
+                    r.width.saturating_sub(2),
+                    r.height.saturating_sub(2),
+                ),
+            );
+        }
+        Dialog::Preset(p) => {
+            let r = center(area, 90, (crate::muse::Preset::ALL.len() as u16 + 4).min(16));
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Preset — ↑/↓ · Enter applies · Esc "),
+                r,
+            );
+            let inner = Rect::new(
+                r.x + 1,
+                r.y + 1,
+                r.width.saturating_sub(2),
+                r.height.saturating_sub(2),
+            );
+            let items: Vec<ListItem> = crate::muse::Preset::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, preset)| {
+                    let style = if i == p.sel {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(Line::from(Span::styled(
+                        format!(" {:<12} {} · {}", preset.name(), preset.hint(), preset.summary()),
+                        style,
+                    )))
+                })
+                .collect();
+            let list_h = crate::muse::Preset::ALL.len() as u16;
+            f.render_widget(
+                List::new(items),
+                Rect::new(inner.x, inner.y, inner.width, list_h),
+            );
+            f.render_widget(
+                Paragraph::new(format!(
+                    "Current: {} · Enter saves — restarts if running",
+                    crate::muse::Preset::parse(&app.settings.profile().preset).name()
+                )),
+                Rect::new(inner.x, inner.y + list_h, inner.width, 1),
             );
         }
         Dialog::Picker(p) => {

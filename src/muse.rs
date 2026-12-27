@@ -226,6 +226,38 @@ impl Preset {
             Preset::Safe => 13_650,
         }
     }
+
+    /// One-line launch summary for the TUI: context, KV, whether the DFlash 2 drafter runs,
+    /// and roughly how much of the card it wants. Automatic's drafter depends on free VRAM.
+    pub fn summary(self) -> String {
+        let gb = |mib: u64| format!("{:.1} GB", mib as f64 / 1024.0);
+        if self == Preset::Auto {
+            return format!(
+                "{} · Q4 · DFlash on/off · ~{}–{}",
+                crate::store::fmt_k(self.ctx()),
+                gb(Preset::Low.needs()),
+                gb(Preset::Fast.needs()),
+            );
+        }
+        let env = self.env();
+        let kv = env
+            .iter()
+            .find(|(k, _)| *k == "KV")
+            .map(|(_, v)| *v)
+            .unwrap_or("Q4");
+        let draft_on = env
+            .iter()
+            .find(|(k, _)| *k == "DRAFT_MAX")
+            .map(|(_, v)| *v != "0")
+            .unwrap_or(false);
+        format!(
+            "{} · {} · DFlash {} · ~{}",
+            crate::store::fmt_k(self.ctx()),
+            kv,
+            if draft_on { "on" } else { "off" },
+            gb(self.needs()),
+        )
+    }
 }
 
 /// The preset to start with `free` MiB of the card free (`None`: nobody can say), or why none is.
@@ -1413,6 +1445,14 @@ mod tests {
         assert_eq!(profile(Preset::Safe).preset, "safe");
         assert_eq!(profile(Preset::Safe).default_ctx, 32_768);
         assert_eq!(profile(Preset::Fast).preset, "fast");
+    }
+
+    #[test]
+    fn preset_summaries_mention_dflash_and_context() {
+        assert_eq!(Preset::Fast.summary(), "256K · Q4 · DFlash on · ~14.3 GB");
+        assert_eq!(Preset::Low.summary(), "256K · Q4 · DFlash off · ~12.4 GB");
+        assert_eq!(Preset::Safe.summary(), "32K · Q6 · DFlash on · ~13.3 GB");
+        assert!(Preset::Auto.summary().contains("DFlash on/off"));
     }
 
     #[test]

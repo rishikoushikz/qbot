@@ -87,6 +87,7 @@ Run `qbot` with no arguments for a full-screen terminal dashboard:
 | :--- | :--- |
 | `s` / `x` | Start / stop the model server |
 | `1` / `2` / `3` | Switch context: **128K / 192K / 256K** (asks to restart if running) |
+| `p` | Muse Glimmer preset: **Automatic / Fast / Low memory / Safe** — the dashboard shows what the next start will resolve to (DFlash, KV, context); changing asks to restart if running |
 | `o` | Open **OpenCode v2** in a project folder (recent-folder history + type-a-path) |
 | `Tab` | Switch the active **model/profile** (list from `~/local-llm/panel-state.json`) |
 | `l` | Tail the server log (`↑/↓` or `j/k`, `PgUp/PgDn`, `Home/End` to scroll) |
