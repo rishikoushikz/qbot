@@ -45,6 +45,18 @@ enum Cmd {
         #[arg(short, long)]
         restart: bool,
     },
+    /// Show or set the Muse Glimmer preset (auto / fast / low / safe)
+    Preset {
+        /// New preset; omit to show the saved one and what the next start resolves to
+        preset: Option<String>,
+        /// Restart the model onto the new preset now
+        #[arg(short, long)]
+        restart: bool,
+    },
+    /// Set the idle auto-unload timeout (minutes, or off)
+    Idle { mins: String },
+    /// Turn auto-start (start the model before OpenCode) on or off
+    Autostart { state: String },
     /// Tail the server log
     Log {
         /// Keep following the log
@@ -120,6 +132,28 @@ fn parse_ctx(s: &str) -> Option<u64> {
     }
 }
 
+/// Human uptime for a duration: `45s`, `12m`, `1h12m`.
+pub fn fmt_uptime(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn parse_preset_name(s: &str) -> Option<crate::muse::Preset> {
+    match s.trim().to_lowercase().as_str() {
+        "auto" | "automatic" => Some(crate::muse::Preset::Auto),
+        "fast" => Some(crate::muse::Preset::Fast),
+        "low" => Some(crate::muse::Preset::Low),
+        "safe" => Some(crate::muse::Preset::Safe),
+        _ => None,
+    }
+}
+
 pub fn ctx_label(n: u64) -> &'static str {
     server::CTX_CHOICES
         .iter()
@@ -155,6 +189,22 @@ pub fn status_line(info: &server::Info, prof: &store::ModelProfile) -> String {
         other => format!("● {} · {engine}", other.label()),
     };
     s.push_str(&format!(" · {} ctx", store::fmt_k(info.n_ctx.max(1))));
+    if prof.is_glimmer() {
+        // The preset this start resolved to; fall back to what the next start would pick.
+        let resolved = info.preset.or_else(|| {
+            crate::muse::choose(
+                crate::muse::Preset::parse(&prof.preset),
+                crate::muse::free_vram_mib(),
+            )
+            .ok()
+        });
+        if let Some(p) = resolved {
+            s.push_str(&format!(" · {}", p.name()));
+        }
+    }
+    if let Some(started) = info.started_at {
+        s.push_str(&format!(" · up {}", fmt_uptime(started.elapsed())));
+    }
     if let Some((used, total)) = info.vram {
         s.push_str(&format!(
             " · VRAM {:.1}/{:.1} GB",
@@ -236,6 +286,9 @@ pub fn run(args: Vec<String>) -> i32 {
         Cmd::Stop => cmd_stop(),
         Cmd::Status { watch } => cmd_status(watch),
         Cmd::Ctx { size, restart } => cmd_ctx(&size, restart),
+        Cmd::Preset { preset, restart } => cmd_preset(preset, restart),
+        Cmd::Idle { mins } => cmd_idle(&mins),
+        Cmd::Autostart { state } => cmd_autostart(&state),
         Cmd::Log { follow, lines } => cmd_log(follow, lines),
         Cmd::Opencode { dir } => cmd_opencode(dir),
         Cmd::Profiles => cmd_profiles(),
@@ -390,6 +443,110 @@ fn cmd_ctx(size: &str, restart: bool) -> i32 {
     0
 }
 
+fn cmd_preset(preset: Option<String>, restart: bool) -> i32 {
+    let mut s = Settings::load();
+    if !s.has_models() {
+        eprintln!("No model installed. Run `qbot setup --model muse` first.");
+        return 1;
+    }
+    let prof = s.profile();
+    if !prof.is_glimmer() {
+        eprintln!(
+            "error: preset is for Muse Glimmer only — active profile is {}",
+            prof.name
+        );
+        return 1;
+    }
+    if let Some(name) = preset {
+        let Some(new_pick) = parse_preset_name(&name) else {
+            eprintln!("error: use auto, fast, low or safe");
+            return 2;
+        };
+        if let Some(profile) = s.profiles.get_mut(s.active_profile) {
+            profile.preset = new_pick.key().into();
+        } else {
+            return 1;
+        }
+        s.save();
+        println!("Preset set to {}.", new_pick.name());
+    }
+    let pick = crate::muse::Preset::parse(&s.profile().preset);
+    println!("Saved preset: {}", pick.name());
+    let free = crate::muse::free_vram_mib();
+    match crate::muse::choose(pick, free) {
+        Ok(r) => {
+            let free_text = free
+                .map(|f| format!(" · {:.1} GB free", f as f64 / 1024.0))
+                .unwrap_or_default();
+            println!("Next start: {} · {}{free_text}", r.name(), r.summary());
+        }
+        Err(e) => println!("Next start: {e}"),
+    }
+    if restart && server::find_pid(prof.port, &prof.model).is_some() {
+        let prof = s.profile().clone();
+        let server = Server::new(prof.clone(), s.ctx);
+        server.stop();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(15)
+            && server::find_pid(prof.port, &prof.model).is_some()
+        {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if !server::wait_port_free(prof.port, Duration::from_secs(10)) {
+            eprintln!("error: port {} is still in use", prof.port);
+            return 1;
+        }
+        if let Err(e) = server.start(s.ctx) {
+            eprintln!("error restarting: {e}");
+            return 1;
+        }
+        println!("Restarting…");
+        if wait_ready(&server, Duration::from_secs(600)) {
+            println!("{}", status_line(&server.info(), &prof));
+        }
+    }
+    0
+}
+
+fn cmd_idle(mins: &str) -> i32 {
+    let n = match mins.trim().to_lowercase().as_str() {
+        "off" | "0" => 0,
+        _ => match mins.trim().parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("error: use a number of minutes, or off");
+                return 2;
+            }
+        },
+    };
+    let mut s = Settings::load();
+    s.idle_unload_mins = n;
+    s.save();
+    let label = if n == 0 {
+        "off".to_string()
+    } else {
+        format!("{n} min")
+    };
+    println!("Idle unload set to {label}.");
+    0
+}
+
+fn cmd_autostart(state: &str) -> i32 {
+    let on = match state.trim().to_lowercase().as_str() {
+        "on" | "true" | "yes" => true,
+        "off" | "false" | "no" => false,
+        _ => {
+            eprintln!("error: use on or off");
+            return 2;
+        }
+    };
+    let mut s = Settings::load();
+    s.auto_start = on;
+    s.save();
+    println!("Auto-start {}.", if on { "on" } else { "off" });
+    0
+}
+
 fn cmd_log(follow: bool, lines: usize) -> i32 {
     print!("{}", server::tail_log(lines));
     if !follow {
@@ -472,7 +629,13 @@ fn cmd_profiles() -> i32 {
             format!(":{}", p.port)
         };
         let preset = if p.is_glimmer() {
-            format!(" · {}", crate::muse::Preset::parse(&p.preset).name())
+            let pick = crate::muse::Preset::parse(&p.preset);
+            match crate::muse::choose(pick, crate::muse::free_vram_mib()) {
+                Ok(r) if pick == crate::muse::Preset::Auto && r != pick => {
+                    format!(" · Automatic → {}", r.name())
+                }
+                _ => format!(" · {}", pick.name()),
+            }
         } else {
             String::new()
         };
@@ -886,6 +1049,20 @@ fn cmd_doctor() -> i32 {
             "not installed: qbot setup --model muse".into()
         },
     );
+    let prof = Settings::load().profile();
+    if prof.is_glimmer() {
+        let pick = crate::muse::Preset::parse(&prof.preset);
+        info(
+            "  preset",
+            true,
+            match crate::muse::choose(pick, crate::muse::free_vram_mib()) {
+                Ok(r) => format!("{} → {} ({})", pick.name(), r.name(), r.summary()),
+                Err(e) => format!("{} → {e}", pick.name()),
+            },
+        );
+    } else {
+        info("  preset", true, "n/a (Glimmer only)".into());
+    }
     for check in crate::muse::checks() {
         // The GPU and the Basalt engine are already reported above (Qwen4's rows).
         if matches!(check.name, "GPU" | "Basalt engine" | "CUDA 13 cuBLAS") {

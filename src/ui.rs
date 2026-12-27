@@ -75,6 +75,21 @@ struct PresetPicker {
     sel: usize,
 }
 
+#[derive(Default)]
+struct SettingsPicker {
+    idle_options: Vec<u32>,
+    idle_sel: usize,
+    auto_start: bool,
+}
+
+fn idle_text(mins: u32) -> String {
+    if mins == 0 {
+        "off".into()
+    } else {
+        format!("{mins} min")
+    }
+}
+
 enum Dialog {
     None,
     ConfirmRestart(u64),
@@ -84,6 +99,7 @@ enum Dialog {
     Install(InstallPicker),
     Uninstall(UninstallPicker),
     Preset(PresetPicker),
+    Settings(SettingsPicker),
     Log,
 }
 
@@ -390,6 +406,37 @@ impl App {
         });
     }
 
+    fn open_settings(&mut self) {
+        if self.setup_task.is_some() {
+            return;
+        }
+        let mut idle_options: Vec<u32> = vec![0, 5, 10, 20, 30, 60];
+        if !idle_options.contains(&self.settings.idle_unload_mins) {
+            idle_options.push(self.settings.idle_unload_mins);
+            idle_options.sort_unstable();
+        }
+        let idle_sel = idle_options
+            .iter()
+            .position(|m| *m == self.settings.idle_unload_mins)
+            .unwrap_or(0);
+        self.dialog = Dialog::Settings(SettingsPicker {
+            idle_options,
+            idle_sel,
+            auto_start: self.settings.auto_start,
+        });
+    }
+
+    fn apply_settings(&mut self, picker: SettingsPicker) {
+        self.settings.idle_unload_mins = picker.idle_options[picker.idle_sel];
+        self.settings.auto_start = picker.auto_start;
+        self.settings.save();
+        self.msg = format!(
+            "Settings saved: idle unload {} · auto-start {}.",
+            idle_text(self.settings.idle_unload_mins),
+            if self.settings.auto_start { "on" } else { "off" }
+        );
+    }
+
     fn open_picker(&mut self) {
         let mut items: Vec<String> = self.settings.recent.clone();
         if let Ok(cwd) = std::env::current_dir() {
@@ -662,6 +709,7 @@ fn handle_key(app: &mut App, code: KeyCode) {
             KeyCode::Char('u') => app.open_install(),
             KeyCode::Char('U') => app.open_uninstall(),
             KeyCode::Char('p') => app.open_preset_picker(),
+            KeyCode::Char('i') => app.open_settings(),
             _ => {}
         },
         Dialog::ConfirmRestart(n) => match code {
@@ -691,6 +739,20 @@ fn handle_key(app: &mut App, code: KeyCode) {
                 let preset = crate::muse::Preset::ALL[p.sel];
                 app.dialog = Dialog::None;
                 app.apply_preset(preset);
+            }
+            KeyCode::Esc => app.dialog = Dialog::None,
+            _ => {}
+        },
+        Dialog::Settings(p) => match code {
+            KeyCode::Up => p.idle_sel = p.idle_sel.saturating_sub(1),
+            KeyCode::Down => {
+                p.idle_sel = (p.idle_sel + 1).min(p.idle_options.len().saturating_sub(1));
+            }
+            KeyCode::Char('a') => p.auto_start = !p.auto_start,
+            KeyCode::Enter => {
+                let picker = std::mem::take(p);
+                app.dialog = Dialog::None;
+                app.apply_settings(picker);
             }
             KeyCode::Esc => app.dialog = Dialog::None,
             _ => {}
@@ -886,6 +948,12 @@ fn render(f: &mut Frame, app: &mut App) {
             Style::default().fg(style),
         )
     };
+    let mut status = status;
+    if !prof.is_remote
+        && let Some(started) = info.started_at
+    {
+        status.push_str(&format!(" · up {}", crate::cli::fmt_uptime(started.elapsed())));
+    }
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(status, status_style),
@@ -972,7 +1040,7 @@ fn render(f: &mut Frame, app: &mut App) {
         ctx_row.push(seg((b'1' + i as u8) as char, *n, label));
     }
     ctx_row.push(Span::raw(
-        "  s start · x stop · p preset · o OpenCode · Tab model · l log · u install · U uninstall · q quit",
+        "  s start · x stop · p preset · i settings · o OpenCode · Tab model · l log · u install · U uninstall · q quit",
     ));
     let mut lines = vec![Line::from(ctx_row)];
     if let Some((text, color)) = app.preset_display() {
@@ -1072,6 +1140,36 @@ fn render(f: &mut Frame, app: &mut App) {
                     crate::muse::Preset::parse(&app.settings.profile().preset).name()
                 )),
                 Rect::new(inner.x, inner.y + list_h, inner.width, 1),
+            );
+        }
+        Dialog::Settings(p) => {
+            let r = center(area, 56, 6);
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Settings — ↑/↓ idle · a auto-start · Enter saves "),
+                r,
+            );
+            let idle = p.idle_options.get(p.idle_sel).copied().unwrap_or(0);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(format!(
+                        "Idle unload: {}  (↑/↓ to change)",
+                        idle_text(idle)
+                    )),
+                    Line::from(format!(
+                        "Auto-start: {}  (a to toggle)",
+                        if p.auto_start { "on" } else { "off" }
+                    )),
+                    Line::from("Enter: save · Esc: cancel"),
+                ]),
+                Rect::new(
+                    r.x + 1,
+                    r.y + 1,
+                    r.width.saturating_sub(2),
+                    r.height.saturating_sub(2),
+                ),
             );
         }
         Dialog::Picker(p) => {

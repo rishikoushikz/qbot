@@ -51,6 +51,10 @@ pub struct Info {
     pub ram: Option<(u64, u64)>, // MiB used, total (whole system)
     pub model_ram: Option<u64>,   // MiB resident in the engine process tree
     pub mtp: bool,
+    /// When the model first became Ready (for the uptime display).
+    pub started_at: Option<Instant>,
+    /// The Glimmer preset the current start resolved to (Automatic → Fast/Low).
+    pub preset: Option<crate::muse::Preset>,
 }
 
 pub struct Server {
@@ -432,6 +436,8 @@ impl Server {
                 ram: None,
                 model_ram: None,
                 mtp: !is_remote,
+                started_at: None,
+                preset: None,
             })),
             profile: Arc::new(Mutex::new(profile)),
             child: Arc::new(Mutex::new(None)),
@@ -464,6 +470,8 @@ impl Server {
         *self.profile.lock().unwrap() = p;
         let mut i = self.info.lock().unwrap();
         i.mtp = false;
+        i.started_at = None;
+        i.preset = None;
         if is_remote {
             i.status = Status::Ready;
             i.n_ctx = def_ctx;
@@ -529,6 +537,7 @@ impl Server {
                 crate::muse::Preset::parse(&prof.preset),
                 crate::muse::free_vram_mib(),
             )?;
+            self.info.lock().unwrap().preset = Some(preset);
             crate::muse::write_script(&crate::muse::folder(), preset.ctx())?;
             let script = crate::store::root().join(prof.script_rel());
             let mut cmd = Command::new(&script);
@@ -715,6 +724,8 @@ fn poll(
         i.status = Status::Ready;
         i.n_ctx = prof.default_ctx.max(4096);
         i.mtp = false;
+        i.started_at = None;
+        i.preset = None;
         i.vram = v;
         i.ram = ram;
         i.model_ram = None;
@@ -797,7 +808,15 @@ fn poll(
         }
     }
     let mut i = info.lock().unwrap();
+    let prev = i.status;
     i.status = status;
+    if status == Status::Ready && prev != Status::Ready {
+        i.started_at = Some(Instant::now());
+    }
+    if status == Status::Stopped {
+        i.started_at = None;
+        i.preset = None;
+    }
     i.vram = v;
     i.ram = ram;
     i.model_ram = model_ram;

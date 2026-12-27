@@ -88,6 +88,7 @@ Run `qbot` with no arguments for a full-screen terminal dashboard:
 | `s` / `x` | Start / stop the model server |
 | `1` / `2` / `3` | Switch context: **128K / 192K / 256K** (asks to restart if running) |
 | `p` | Muse Glimmer preset: **Automatic / Fast / Low memory / Safe** — the dashboard shows what the next start will resolve to (DFlash, KV, context); changing asks to restart if running |
+| `i` | Settings: idle auto-unload timeout and auto-start toggle |
 | `o` | Open **OpenCode v2** in a project folder (recent-folder history + type-a-path) |
 | `Tab` | Switch the active **model/profile** (list from `~/local-llm/panel-state.json`) |
 | `l` | Tail the server log (`↑/↓` or `j/k`, `PgUp/PgDn`, `Home/End` to scroll) |
@@ -109,6 +110,10 @@ qbot start [--ctx 192k] [--wait]   # start the server (optionally block until re
 qbot stop                          # stop it
 qbot status [--watch]              # status line, live-updating with --watch
 qbot ctx 256k --restart            # change context, restart now if running
+qbot preset                        # show saved preset + what the next start resolves to
+qbot preset low --restart          # set preset (auto/fast/low/safe), restart now if running
+qbot idle 30                       # idle auto-unload timeout (minutes, or off)
+qbot autostart on                  # start the model before OpenCode
 qbot log [-f] [--lines 100]        # tail the server log
 qbot opencode [dir]                # launch OpenCode in a folder (auto-starts model)
 qbot profiles                      # list saved model profiles (* = active)
