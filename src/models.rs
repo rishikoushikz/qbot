@@ -1,7 +1,7 @@
 //! The models qbot can install: what each one is, how big it is and whether it's here.
 //!
 //! Qwen4 runs on Basalt (`~/local-llm/basalt`) from `~/local-llm/models`. Muse Glimmer 1.5
-//! 30B runs as an EXL3 pack on TabbyAPI/ExLlamaV3 in `~/local-llm/tabbyapi` (see
+//! 30B runs as an EXL3 pack on glimmer-exl3-cpp in `~/local-llm/glimmer-exl3-cpp` (see
 //! [`crate::muse`]).
 use crate::muse;
 use crate::server;
@@ -27,7 +27,7 @@ impl ModelKind {
     pub fn blurb(self) -> &'static str {
         match self {
             ModelKind::Qwen4 => "Basalt engine · NVFP4 · ~34 GB · fast coding",
-            ModelKind::Muse => "TabbyAPI · EXL3 3.0 · ~14.6 GB · 256K on a 16 GB card",
+            ModelKind::Muse => "glimmer-exl3-cpp · EXL3 3.0 · ~14.6 GB · 256K on a 16 GB card",
         }
     }
 

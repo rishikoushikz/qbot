@@ -1,6 +1,7 @@
 //! Starting/stopping llama-server (or using a remote OpenAI-compatible profile)
 //! and watching its state on a background thread (polled every 1.5 s).
 use crate::store::{ModelProfile, models_dir, root};
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -47,6 +48,8 @@ pub struct Info {
     pub status: Status,
     pub n_ctx: u64,
     pub vram: Option<(u64, u64)>, // MiB used, total
+    pub ram: Option<(u64, u64)>, // MiB used, total (whole system)
+    pub model_ram: Option<u64>,   // MiB resident in the engine process tree
     pub mtp: bool,
 }
 
@@ -262,14 +265,16 @@ pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
             .map(|a| a.rsplit(|b| *b == b'/').next().unwrap_or(a));
         let is_llama = program == Some(b"llama-server");
         // Basalt's launcher is a Python program (`python -m serve.server`) or the `basalt`
-        // binary itself; TabbyAPI runs `python main.py` from its own folder.
+        // binary itself; Muse Glimmer's native engine is `glimmer-exl3-cpp` (old TabbyAPI
+        // installs ran `python main.py`).
         let is_tabby = program.is_some_and(|p| p.starts_with(b"python"))
             && parts.iter().any(|a| a.ends_with(b"main.py"));
+        let is_glimmer = program == Some(b"glimmer-exl3-cpp");
         let is_basalt_server = program == Some(b"basalt")
             || parts
                 .iter()
                 .any(|a| a.ends_with(b"/bin/basalt") || a.ends_with(b"serve.server"));
-        if !is_llama && !is_basalt_server && !is_tabby {
+        if !is_llama && !is_basalt_server && !is_tabby && !is_glimmer {
             continue;
         }
         let matches_model =
@@ -277,7 +282,7 @@ pub fn find_pid(port: u16, model_file: &str) -> Option<i32> {
         let matches_port = parts
             .windows(2)
             .any(|w| w[0] == b"--port" && w[1] == port_str.as_bytes());
-        // TabbyAPI takes its port from config.yml, so its folder is the reliable marker.
+        // The engine's folder is the reliable marker for the script-launched launchers.
         let matches_cwd = std::fs::read_link(e.path().join("cwd"))
             .ok()
             .and_then(|c| c.file_name().map(|n| n.to_string_lossy() == needle))
@@ -321,6 +326,92 @@ pub fn vram() -> Option<(u64, u64)> {
     Some((it.next()??, it.next()??))
 }
 
+/// Whole-system RAM as (MiB used, MiB total) from `/proc/meminfo`.
+/// Used is `MemTotal − MemAvailable`, so page cache doesn't inflate it.
+pub fn system_ram() -> Option<(u64, u64)> {
+    parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn meminfo_kib(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find(|l| l.starts_with(key))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok())
+}
+
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let total = meminfo_kib(text, "MemTotal:")?;
+    if total == 0 {
+        return None;
+    }
+    // MemAvailable is the honest "free" figure; MemFree is the fallback for old kernels.
+    let avail = meminfo_kib(text, "MemAvailable:").or_else(|| meminfo_kib(text, "MemFree:"))?;
+    Some((total.saturating_sub(avail) / 1024, total / 1024))
+}
+
+fn parse_rss_kib(text: &str) -> Option<u64> {
+    meminfo_kib(text, "VmRSS:")
+}
+
+/// Resident set size of one process, in KiB, from `/proc/<pid>/status`.
+fn rss_kib(pid: i32) -> Option<u64> {
+    parse_rss_kib(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+}
+
+/// Parent pid from `/proc/<pid>/stat` (the comm field in parens may contain spaces).
+fn ppid_of(pid: i32) -> Option<i32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = text.rsplit_once(')')?.1;
+    // Fields after comm: state, ppid, ...
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The root pid plus every descendant, given a `(pid, ppid)` list.
+fn tree_pids(ppid: &[(i32, i32)], root: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([root]);
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        queue.extend(
+            ppid.iter()
+                .filter(|(_, parent)| *parent == pid)
+                .map(|(child, _)| *child),
+        );
+    }
+    out
+}
+
+/// RAM resident in the engine process tree rooted at `root`, in MiB.
+/// Sums RSS over the engine and its children; shared pages are counted once per process.
+pub fn model_ram_mib(root: i32) -> Option<u64> {
+    let mut ppid = Vec::new();
+    let mut rss = Vec::new();
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if let Some(p) = ppid_of(pid) {
+            ppid.push((pid, p));
+        }
+        if let Some(r) = rss_kib(pid) {
+            rss.push((pid, r));
+        }
+    }
+    if !rss.iter().any(|(pid, _)| *pid == root) {
+        return None;
+    }
+    Some(
+        tree_pids(&ppid, root)
+            .iter()
+            .filter_map(|pid| rss.iter().find(|(p, _)| p == pid).map(|(_, r)| r / 1024))
+            .sum(),
+    )
+}
+
 impl Server {
     pub fn new(profile: ModelProfile, n_ctx: u64) -> Self {
         let is_remote = profile.is_remote;
@@ -338,6 +429,8 @@ impl Server {
                 },
                 n_ctx: init_ctx,
                 vram: None,
+                ram: None,
+                model_ram: None,
                 mtp: !is_remote,
             })),
             profile: Arc::new(Mutex::new(profile)),
@@ -426,34 +519,62 @@ impl Server {
             let _ = writeln!(log, "[qbot] {note}");
             let _ = log.flush();
         }
-        let child = if prof.engine() == crate::store::Engine::Exl3 {
+        let child = if prof.engine() == crate::store::Engine::Glimmer {
             let lacks = crate::muse::missing(&crate::muse::folder());
             if !lacks.is_empty() {
                 return Err(crate::muse::missing_words(&lacks));
             }
-            // The context is a config value in TabbyAPI, so it is written before every start.
-            crate::muse::write_config(ctx_size)?;
+            // llm_panel's presets: Automatic picks from the card's free memory first.
+            let preset = crate::muse::choose(
+                crate::muse::Preset::parse(&prof.preset),
+                crate::muse::free_vram_mib(),
+            )?;
+            crate::muse::write_script(&crate::muse::folder(), preset.ctx())?;
             let script = crate::store::root().join(prof.script_rel());
             let mut cmd = Command::new(&script);
             cmd.current_dir(crate::muse::folder())
                 .env("PORT", prof.port.to_string());
+            for (k, v) in preset.env() {
+                cmd.env(k, v);
+            }
+            // (only the folder's own model and settings: whatever qbot was started with)
+            for k in ["GLIMMER_MODEL", "GLIMMER_DRAFT", "CHUNK", "CACHE_RAM", "EFFORT"] {
+                cmd.env_remove(k);
+            }
             let extra: Vec<&str> = prof.extra_args.split_whitespace().collect();
             cmd.args(extra);
             let _ = writeln!(
                 log,
-                "[qbot] Muse Glimmer starts on TabbyAPI (EXL3 3.0 bpw, {} ctx)",
-                ctx_size
+                "[qbot] Muse Glimmer starts on glimmer-exl3-cpp (EXL3 3.0 bpw, {}, {} ctx)",
+                preset.name(),
+                preset.ctx()
             );
             let _ = log.flush();
-            cmd.stdin(Stdio::null())
+            let child = cmd
+                .stdin(Stdio::null())
                 .stdout(log)
                 .stderr(log2)
                 .process_group(0)
                 .spawn()
-                .map_err(|e| format!("couldn't start TabbyAPI: {e}"))?
-        } else if prof.engine() == crate::store::Engine::Glimmer {
+                .map_err(|e| format!("couldn't start glimmer-exl3-cpp: {e}"))?;
+            // The engine writes its API key at first start; OpenCode's config must carry it,
+            // so wait for it (it's written before the model loads) and refresh the provider.
+            let (prof2, ctx2) = (prof.clone(), ctx_size);
+            std::thread::spawn(move || {
+                for _ in 0..240 {
+                    if crate::muse::api_key().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if crate::muse::api_key().is_some() {
+                    crate::setup::merge_opencode_for(&prof2, ctx2);
+                }
+            });
+            child
+        } else if prof.engine() == crate::store::Engine::Exl3 {
             return Err(
-                "Muse Glimmer moved from Basalt to TabbyAPI — run `qbot setup --model muse` to install it."
+                "Muse Glimmer moved from TabbyAPI to its native glimmer-exl3-cpp engine — run `qbot setup --model muse` to reinstall it."
                     .into(),
             );
         } else if prof.engine() == crate::store::Engine::Basalt {
@@ -588,12 +709,15 @@ fn poll(
 ) {
     let prof = profile.lock().unwrap().clone();
     let v = vram();
+    let ram = system_ram();
     if prof.is_remote {
         let mut i = info.lock().unwrap();
         i.status = Status::Ready;
         i.n_ctx = prof.default_ctx.max(4096);
         i.mtp = false;
         i.vram = v;
+        i.ram = ram;
+        i.model_ram = None;
         return;
     }
 
@@ -606,6 +730,7 @@ fn poll(
     let child_alive = guard.is_some();
     drop(guard);
     let pid = find_pid(prof.port, &prof.model);
+    let model_ram = pid.and_then(model_ram_mib);
     let since_stop = *stopping.lock().unwrap();
     let status = match (pid, since_stop) {
         (None, _) => {
@@ -674,6 +799,8 @@ fn poll(
     let mut i = info.lock().unwrap();
     i.status = status;
     i.vram = v;
+    i.ram = ram;
+    i.model_ram = model_ram;
     if let Some(n) = n_ctx {
         i.n_ctx = n;
     }
@@ -738,6 +865,41 @@ mod tests {
         assert_eq!(parse_basalt_version("v0.11"), Some((0, 11, 0)));
         assert_eq!(parse_basalt_version("garbage"), None);
         assert_eq!(parse_basalt_version(""), None);
+    }
+
+    #[test]
+    fn system_ram_is_total_minus_available() {
+        let sample = "MemTotal:       32447656 kB\nMemAvailable:   16155860 kB\nMemFree:         2950272 kB\n";
+        assert_eq!(parse_meminfo(sample), Some((15909, 31687)));
+    }
+
+    #[test]
+    fn system_ram_falls_back_to_memfree_and_handles_bad_input() {
+        assert_eq!(
+            parse_meminfo("MemTotal: 1048576 kB\nMemFree: 524288 kB\n"),
+            Some((512, 1024))
+        );
+        assert_eq!(parse_meminfo("MemFree: 524288 kB\n"), None);
+        assert_eq!(parse_meminfo("MemTotal: 0 kB\nMemFree: 0 kB\n"), None);
+        assert_eq!(
+            parse_meminfo("MemTotal: 100 kB\nMemAvailable: 200 kB\n"),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn reads_the_rss_line_from_status() {
+        assert_eq!(parse_rss_kib("VmRSS:    12915300 kB\n"), Some(12_915_300));
+        assert_eq!(parse_rss_kib("garbage\n"), None);
+    }
+
+    #[test]
+    fn tree_pids_walks_descendants_only() {
+        let ppid = [(2, 1), (3, 1), (4, 2), (5, 3), (6, 99)];
+        let mut tree = tree_pids(&ppid, 1);
+        tree.sort();
+        assert_eq!(tree, vec![1, 2, 3, 4, 5]);
+        assert_eq!(tree_pids(&ppid, 42), vec![42]);
     }
 
     #[test]

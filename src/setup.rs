@@ -1,5 +1,5 @@
 //! Headless installer for NVIDIA RTX 50-series (Blackwell): installs uv, Basalt (latest
-//! Linux x64) and CUDA 13 cuBLAS for Qwen4, TabbyAPI/ExLlamaV3 for Muse Glimmer, the chosen
+//! Linux x64) and CUDA 13 cuBLAS for Qwen4, the native glimmer-exl3-cpp engine for Muse Glimmer, the chosen
 //! model packs, and wires OpenCode to the local endpoints.
 use crate::server;
 use crate::store::{ModelProfile, root};
@@ -124,6 +124,8 @@ pub struct SetupOptions {
     pub ctx_size: u64,
     pub ram_gb: u64,
     pub install_opencode: bool,
+    /// Muse Glimmer's starting preset.
+    pub preset: crate::muse::Preset,
     /// Only say what would happen.
     pub dry_run: bool,
 }
@@ -170,12 +172,7 @@ pub fn run_setup(
         persist_profiles(&profiles, &opts.models);
     }
     if opts.models.contains(&ModelKind::Muse) {
-        let ctx = if opts.ctx_size > 0 {
-            opts.ctx_size
-        } else {
-            131072
-        };
-        profiles.push(crate::muse::install(ctx, cancel, p)?);
+        profiles.push(crate::muse::install(opts.preset, cancel, p)?);
         persist_profiles(&profiles, &opts.models);
     }
 
@@ -218,10 +215,11 @@ pub fn run_setup(
             p.log("Added the Basalt provider to ~/.config/opencode/opencode.json (existing settings preserved).".into());
         }
         if opts.models.contains(&ModelKind::Muse) {
+            let key = crate::muse::api_key().unwrap_or_else(|| "local".into());
             merge_opencode(
                 ("glimmer", "Glimmer (Local)"),
                 &format!("http://127.0.0.1:{}/v1", crate::muse::PORT),
-                "local",
+                &key,
                 "glimmer",
                 "Muse Glimmer 1.5 30B Uncensored (EXL3)",
                 crate::models::clamp_ctx(ModelKind::Muse, opts.ctx_size.max(32768)),
@@ -411,6 +409,7 @@ fn run_qwen4(
         base_url: String::new(),
         api_key: String::new(),
         default_ctx: ctx_size,
+        preset: String::new(),
         extra_args: String::new(),
     };
     Ok(profile)
@@ -485,8 +484,21 @@ pub fn merge_opencode_config(
     );
 }
 
+/// The key OpenCode should send for `profile`: its own, else the Glimmer engine's generated
+/// key, else the `local` placeholder (Basalt and llama.cpp need none).
+pub fn opencode_key(profile: &ModelProfile) -> String {
+    let own = profile.api_key.trim();
+    if !own.is_empty() {
+        return own.to_string();
+    }
+    if profile.is_glimmer() {
+        return crate::muse::api_key().unwrap_or_else(|| "local".into());
+    }
+    "local".into()
+}
+
 /// Adds the active profile to OpenCode under its own provider (Glimmer has its own port and
-/// keeps Basalt's `local` placeholder key).
+/// needs the key its engine generated; Basalt keeps the `local` placeholder).
 pub fn merge_opencode_for(profile: &ModelProfile, ctx_size: u64) {
     let base_url = if profile.is_remote {
         profile.base_url.trim_end_matches('/').to_string()
@@ -494,12 +506,10 @@ pub fn merge_opencode_for(profile: &ModelProfile, ctx_size: u64) {
         format!("http://127.0.0.1:{}/v1", profile.port)
     };
     if profile.is_glimmer() {
-        let key = profile.api_key.trim();
-        let key = if key.is_empty() { "local" } else { key };
         merge_opencode(
             ("glimmer", "Glimmer (Local)"),
             &base_url,
-            key,
+            &opencode_key(profile),
             "glimmer",
             "Muse Glimmer 1.5 30B Uncensored (EXL3)",
             crate::models::clamp_ctx(crate::models::ModelKind::Muse, ctx_size.max(32768)),
@@ -957,6 +967,16 @@ fn download_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_key_prefers_the_profiles_own_key() {
+        let mut p = ModelProfile::default();
+        p.is_remote = true;
+        p.api_key = "sk-test".into();
+        assert_eq!(opencode_key(&p), "sk-test");
+        // Basalt and llama.cpp have no auth: the `local` placeholder.
+        assert_eq!(opencode_key(&ModelProfile::default()), "local");
+    }
 
     #[test]
     fn merge_writes_v2_providers_and_preserves_settings() {

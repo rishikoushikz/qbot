@@ -10,9 +10,9 @@ pub fn models_dir() -> PathBuf {
 }
 
 /// Which engine runs a local model. Older settings files have no `engine` field: they were
-/// written when qbot only knew Basalt, so `Basalt` is the default. `Glimmer` marks the old
-/// Basalt build of Muse Glimmer (kept so its folder and profile can be migrated); `Exl3`
-/// marks the current TabbyAPI/ExLlamaV3 build.
+/// written when qbot only knew Basalt, so `Basalt` is the default. `Exl3` marks the old
+/// TabbyAPI build of Muse Glimmer (its profiles are asked to reinstall); `Glimmer` marks the
+/// current native glimmer-exl3-cpp build.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
@@ -44,6 +44,8 @@ pub struct ModelProfile {
     pub api_key: String,
     /// Context length for remote endpoints (or default for custom local models).
     pub default_ctx: u64,
+    /// Muse Glimmer's preset: "", "fast", "low" or "safe" (Automatic when empty).
+    pub preset: String,
     /// Local only: extra CLI args passed to llama-server.
     pub extra_args: String,
 }
@@ -61,6 +63,7 @@ impl Default for ModelProfile {
             base_url: String::new(),
             api_key: String::new(),
             default_ctx: 131072,
+            preset: String::new(),
             extra_args: String::new(),
         }
     }
@@ -90,7 +93,7 @@ impl ModelProfile {
     pub fn script_rel(&self) -> &'static str {
         match self.engine() {
             Engine::Exl3 => "tabbyapi/start-tabby.sh",
-            Engine::Glimmer => "glimmer-basalt/start-glimmer.sh",
+            Engine::Glimmer => "glimmer-exl3-cpp/start-glimmer.sh",
             Engine::Basalt => "start-server.sh",
             Engine::Llama => "",
         }

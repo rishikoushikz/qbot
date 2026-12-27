@@ -1,4 +1,4 @@
-//! Full-screen terminal dashboard: start/stop the model, switch context, watch VRAM,
+//! Full-screen terminal dashboard: start/stop the model, switch context, watch VRAM and RAM,
 //! launch OpenCode, run the installer. No chat.
 use ratatui::crossterm::event::{KeyCode, KeyEventKind};
 use ratatui::{
@@ -401,6 +401,7 @@ impl App {
                 ctx_size: ctx_sel,
                 ram_gb: setup::total_ram_gb(),
                 install_opencode: true,
+                preset: crate::muse::Preset::default(),
                 dry_run: false,
             };
             let r = setup::run_setup(&c2, &opts, &mut p).map(|_| "Setup complete.".to_string());
@@ -647,6 +648,7 @@ fn render(f: &mut Frame, app: &mut App) {
         .constraints([
             Constraint::Length(1),
             Constraint::Length(3),
+            Constraint::Length(3),
             Constraint::Min(3),
             Constraint::Length(1),
         ])
@@ -723,6 +725,33 @@ fn render(f: &mut Frame, app: &mut App) {
     };
     f.render_widget(gauge, rows[1]);
 
+    // RAM gauge (whole system, with the model's own share)
+    let ram_gauge = match info.ram {
+        Some((used, total)) => {
+            let frac = (used as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+            let model_part = match info.model_ram {
+                Some(m) => format!(" · model {:.1} GB", m as f64 / 1024.0),
+                None => " · model —".to_string(),
+            };
+            Gauge::default()
+                .block(Block::default().borders(Borders::ALL).title(format!(
+                    " RAM {:.1}/{:.1} GB (whole system){model_part} ",
+                    used as f64 / 1024.0,
+                    total as f64 / 1024.0
+                )))
+                .gauge_style(Style::default().fg(if frac > 0.95 {
+                    Color::Red
+                } else {
+                    Color::Green
+                }))
+                .ratio(frac as f64)
+        }
+        None => Gauge::default()
+            .block(Block::default().borders(Borders::ALL).title(" RAM n/a "))
+            .ratio(0.0),
+    };
+    f.render_widget(ram_gauge, rows[2]);
+
     // context selector + hints + message
     let seg = |key: char, n: u64, label: &str| {
         Span::styled(
@@ -755,7 +784,7 @@ fn render(f: &mut Frame, app: &mut App) {
             Line::from(ctx_row),
             Line::from(Span::styled(msg, Style::default().fg(Color::Yellow))),
         ]),
-        rows[2],
+        rows[3],
     );
 
     match &app.dialog {

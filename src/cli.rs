@@ -12,7 +12,7 @@ use crate::store::{self, Settings};
 #[command(
     name = "qbot",
     version,
-    about = "Terminal control for local model servers (Basalt and TabbyAPI)"
+    about = "Terminal control for local model servers (Basalt and glimmer-exl3-cpp)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -64,7 +64,7 @@ enum Cmd {
         #[arg(short, long)]
         restart: bool,
     },
-    /// Run the one-click installer (Qwen4 on Basalt, Muse Glimmer on TabbyAPI, OpenCode)
+    /// Run the one-click installer (Qwen4 on Basalt, Muse Glimmer on glimmer-exl3-cpp, OpenCode)
     Setup {
         #[arg(long)]
         ctx: Option<String>,
@@ -74,9 +74,12 @@ enum Cmd {
         /// Say what would be installed, change nothing
         #[arg(long)]
         dry_run: bool,
-        /// Install TabbyAPI + ExLlamaV3 (or Basalt for Qwen4) only, no model download
+        /// Build glimmer-exl3-cpp (or install Basalt for Qwen4) only, no model download
         #[arg(long)]
         engine_only: bool,
+        /// Muse Glimmer's preset: automatic (default), fast, low or safe
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
         /// Don't ask, install everything including OpenCode
         #[arg(long)]
         yes: bool,
@@ -128,10 +131,18 @@ pub fn ctx_label(n: u64) -> &'static str {
 
 pub fn status_line(info: &server::Info, prof: &store::ModelProfile) -> String {
     if prof.is_remote {
-        return format!(
+        let mut s = format!(
             "● Ready · remote · {}",
             store::fmt_k(prof.default_ctx.max(4096))
         );
+        if let Some((used, total)) = info.ram {
+            s.push_str(&format!(
+                " · RAM {:.1}/{:.1} GB",
+                used as f64 / 1024.0,
+                total as f64 / 1024.0
+            ));
+        }
+        return s;
     }
     let engine = if prof.is_glimmer() {
         "Glimmer"
@@ -150,6 +161,16 @@ pub fn status_line(info: &server::Info, prof: &store::ModelProfile) -> String {
             used as f64 / 1024.0,
             total as f64 / 1024.0
         ));
+    }
+    if let Some((used, total)) = info.ram {
+        s.push_str(&format!(
+            " · RAM {:.1}/{:.1} GB",
+            used as f64 / 1024.0,
+            total as f64 / 1024.0
+        ));
+        if let Some(m) = info.model_ram {
+            s.push_str(&format!(" · model {:.1} GB", m as f64 / 1024.0));
+        }
     }
     s
 }
@@ -180,11 +201,7 @@ pub fn open_opencode_dir(dir: &str) -> Result<(), String> {
     let s = Settings::load();
     let prof = s.profile().clone();
     setup::merge_opencode_for(&prof, s.ctx);
-    let api_key = if prof.api_key.trim().is_empty() {
-        "local".into()
-    } else {
-        prof.api_key.trim().to_string()
-    };
+    let api_key = setup::opencode_key(&prof);
 
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let bin = if home.join(".local/bin/opencode").is_file() {
@@ -228,8 +245,9 @@ pub fn run(args: Vec<String>) -> i32 {
             model,
             dry_run,
             engine_only,
+            preset,
             yes,
-        } => cmd_setup(ctx, model, dry_run, engine_only, yes),
+        } => cmd_setup(ctx, model, dry_run, engine_only, preset, yes),
         Cmd::Uninstall {
             models,
             all,
@@ -453,7 +471,12 @@ fn cmd_profiles() -> i32 {
         } else {
             format!(":{}", p.port)
         };
-        println!("{mark} [{i}] {}  ({end})", p.name);
+        let preset = if p.is_glimmer() {
+            format!(" · {}", crate::muse::Preset::parse(&p.preset).name())
+        } else {
+            String::new()
+        };
+        println!("{mark} [{i}] {}  ({end}{preset})", p.name);
     }
     0
 }
@@ -518,8 +541,13 @@ fn cmd_setup(
     model: Vec<String>,
     dry_run: bool,
     engine_only: bool,
+    preset: Option<String>,
     yes: bool,
 ) -> i32 {
+    let preset = preset
+        .as_deref()
+        .map(crate::muse::Preset::parse)
+        .unwrap_or_default();
     let ctx_size = ctx.as_deref().and_then(parse_ctx).unwrap_or_else(|| {
         match server::detect_gpu_full().map(|g| g.1) {
             Some(vram) if vram >= 15_000 => 131072,
@@ -545,7 +573,7 @@ fn cmd_setup(
         return match crate::muse::install_engine_only(&cancel, &mut PrintProgress) {
             Ok(()) => {
                 println!(
-                    "\nTabbyAPI with ExLlamaV3 is ready. Run `qbot setup --model muse` to fetch the EXL3 pack."
+                    "\nglimmer-exl3-cpp is ready. Run `qbot setup --model muse` to fetch the EXL3 pack."
                 );
                 0
             }
@@ -561,6 +589,7 @@ fn cmd_setup(
         ctx_size,
         ram_gb: setup::total_ram_gb(),
         install_opencode: yes,
+        preset,
         dry_run,
     };
     match setup::run_setup(&cancel, &opts, &mut PrintProgress) {
